@@ -345,6 +345,8 @@ protected:
 		Theme::colors["proc_box"] = "";
 		Theme::colors["div_line"] = "";
 		Theme::colors["meter_bg"] = "";
+		Theme::colors["core_p_fg"] = "";
+		Theme::colors["core_e_fg"] = "";
 		Theme::colors["inactive_fg"] = "";
 		Theme::colors["graph_text"] = "";
 		Theme::colors["process_start"] = "";
@@ -383,22 +385,23 @@ protected:
 		Cpu::shown = true;
 		Cpu::redraw = true;
 
-#ifdef __APPLE__
-		// Apple Silicon core info
-		Cpu::cpu_core_info.p_cores = 4;
-		Cpu::cpu_core_info.e_cores = 4;
-		Cpu::cpu_core_info.p_freq_mhz = 3200;
-		Cpu::cpu_core_info.e_freq_mhz = 2100;
-#endif
+		SetHybridCores(4, 4);
+	}
+
+	//? E-cores come first, as on Apple Silicon
+	static void SetHybridCores(int p_cores, int e_cores) {
+		Shared::coreCount = p_cores + e_cores;
+		Cpu::core_types.assign(e_cores, Cpu::CoreType::Efficiency);
+		Cpu::core_types.insert(Cpu::core_types.end(), p_cores, Cpu::CoreType::Performance);
+		Cpu::core_freqs = {.performance = 3200, .efficiency = 2100};
+		Config::bools["show_core_type"] = true;
+		Config::bools["cpu_cluster_cores"] = true;
+		Config::bools["show_cpu_freq"] = true;
 	}
 
 #ifdef __APPLE__
 	void ApplyAppleSiliconConfig(int p_cores, int e_cores) {
-		Cpu::cpu_core_info.p_cores = p_cores;
-		Cpu::cpu_core_info.e_cores = e_cores;
-		Cpu::cpu_core_info.p_freq_mhz = 3200;
-		Cpu::cpu_core_info.e_freq_mhz = 2100;
-		Shared::coreCount = p_cores + e_cores;
+		SetHybridCores(p_cores, e_cores);
 		Cpu::redraw = true;
 		Draw::calcSizes();
 	}
@@ -549,10 +552,13 @@ TEST_P(CpuDrawAppleSiliconConfigTest, AppleSiliconLayoutHasExpectedContent) {
 	EXPECT_TRUE(stripped.find("E-CPU") != string::npos)
 		<< cfg.name << ": Apple Silicon output should contain E-CPU header";
 
-	EXPECT_TRUE(stripped.find("P0") != string::npos)
-		<< cfg.name << ": Apple Silicon output should contain P-core labels (P0, P1, ...)";
+	EXPECT_TRUE(stripped.find("P" + std::to_string(cfg.e_cores)) != string::npos)
+		<< cfg.name << ": P-core labels should start after the E-cores";
 	EXPECT_TRUE(stripped.find("E0") != string::npos)
 		<< cfg.name << ": Apple Silicon output should contain E-core labels (E0, E1, ...)";
+
+	EXPECT_TRUE(stripped.find("3.2 GHz") != string::npos) << cfg.name << ": P-CPU header should show its frequency";
+	EXPECT_TRUE(stripped.find("2.1 GHz") != string::npos) << cfg.name << ": E-CPU header should show its frequency";
 
 	// Render box to virtual terminal buffer, then validate structure
 	TerminalBuffer term_buf(Term::height, Term::width);

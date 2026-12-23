@@ -266,18 +266,12 @@ namespace Cpu {
 
 	auto get_cpuHz() -> string;
 
-#ifdef __APPLE__
-	//* Apple Silicon P-core and E-core information
-	struct core_info {
-		int p_cores = 0;      // Performance cores (perflevel0) - indices e_cores to e_cores+p_cores-1
-		int e_cores = 0;      // Efficiency cores (perflevel1) - indices 0 to e_cores-1
-		int p_freq_mhz = 0;   // Current P-cluster frequency in MHz
-		int e_freq_mhz = 0;   // Current E-cluster frequency in MHz
+	//* Current average frequency per core type in MHz, 0 when unknown
+	struct core_type_freq {
+		int performance = 0;
+		int efficiency = 0;
 	};
-	extern core_info cpu_core_info;
-	auto get_core_info() -> core_info;
-	void update_core_frequencies();  // Update current P/E frequencies via IOReport
-#endif
+	extern core_type_freq core_freqs;
 
 	//* Get battery info from /sys
 	auto get_battery() -> tuple<int, float, long, string>;

@@ -1023,14 +1023,17 @@ namespace Cpu {
 				const auto [temp, unit] = celsius_to(cluster_temp_value, temp_scale);
 				cluster_temp = rjust(to_string(temp), 4) + unit;
 			}
-			auto draw_cluster_header = [&](const string_view label, const long long average, const bool show_stats = false) {
+			auto draw_cluster_header = [&](const string_view label, const long long average, const int freq_mhz, const bool show_stats = false) {
 				const auto average_text = rjust(to_string(average), 4);
 				const auto stats_width = show_stats ? (show_temps ? (show_temp_graph ? 6 : 0) + 6 : 0) + (show_watts ? 6 : 0) : 0;
 				const auto fixed_width = static_cast<int>(label.size() + 1 + average_text.size() + stats_width + Symbols::v_line.size());
-				const auto meter_width = max(1, b_width - fixed_width);
+				//? Frequency is padded to keep the meter width stable, and left out when the meter would get too small
+				string freq_text = Config::getB("show_cpu_freq") and freq_mhz > 0 ? ' ' + rjust(format_freq(freq_mhz), 7) : "";
+				if (b_width - fixed_width - static_cast<int>(freq_text.size()) < 5) freq_text.clear();
+				const auto meter_width = max(1, b_width - fixed_width - static_cast<int>(freq_text.size()));
 				out += Mv::to(b_y + cy + 1, b_x + 1) + Theme::c("main_fg") + Fx::b + string(label) + Fx::ub + " "
 					+ Draw::Meter{meter_width, "cpu"}(average)
-					+ Theme::g("cpu").at(clamp(average, 0ll, 100ll)) + average_text + Theme::c("main_fg") + '%';
+					+ Theme::g("cpu").at(clamp(average, 0ll, 100ll)) + average_text + Theme::c("main_fg") + '%' + freq_text;
 				if (show_stats and show_temps) {
 					const auto temp_color = Theme::g("temp").at(clamp(cluster_temp_value * 100 / safe_cpu_temp_max, 0ll, 100ll));
 					if (show_temp_graph) {
@@ -1050,7 +1053,7 @@ namespace Cpu {
 			
 			//? Draw P-CPU header
 			const long long p_avg = cluster_avg(p_indices);
-			draw_cluster_header("P-CPU", p_avg, true);
+			draw_cluster_header("P-CPU", p_avg, Cpu::core_freqs.performance, true);
 			
 			//? Draw P-cores (row-major: fill each row across columns, then move down)
 			const int p_rows = (int)ceil((double)p_indices.size() / b_columns);
@@ -1067,7 +1070,7 @@ namespace Cpu {
 			//? Draw E-CPU header
 			if (cy < max_row) {
 				const long long e_avg = cluster_avg(e_indices);
-				draw_cluster_header("E-CPU", e_avg);
+				draw_cluster_header("E-CPU", e_avg, Cpu::core_freqs.efficiency);
 			}
 			
 			//? Draw E-cores (row-major)

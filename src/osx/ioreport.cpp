@@ -21,7 +21,7 @@ tab-size = 4
 Provides sudoless CPU frequency monitoring via Apple's IOReport framework.
 Library: /usr/lib/libIOReport.dylib
 
-We use the ECPM/PCPM channels from "CPU Stats" -> "CPU Complex Performance States"
+We use the ECPM/PCPM/PCPM1/... channels from "CPU Stats" -> "CPU Complex Performance States"
 to get cluster-level frequency data. Frequency tables are read from the pmgr device
 (voltage-states1-sram for E-CPU, voltage-states5-sram for P-CPU).
 
@@ -36,6 +36,8 @@ Frequency calculation: weighted average of (residency × frequency) for each sta
 
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -226,7 +228,7 @@ namespace {
 
 	// Initialize IOReport subscription
 	bool init_subscription() {
-		CFMutableDictionaryRef cpu_chan = IOReportCopyChannelsInGroup(CFSTR("CPU Stats"), nullptr, 0, 0, 0);
+		CFMutableDictionaryRef cpu_chan = IOReportCopyChannelsInGroup(CFSTR("CPU Stats"), CFSTR("CPU Complex Performance States"), 0, 0, 0);
 		if (cpu_chan == nullptr) return false;
 
 		g_channels = cpu_chan;
@@ -303,47 +305,60 @@ namespace IOReport {
 		return g_available;
 	}
 
-	//? Process a single IOReport channel sample and extract frequency if it's ECPM/PCPM
+	Cluster parse_cluster(std::string_view channel) {
+		//? Ultra chips prefix every channel with its die, "DIE_0_PCPM"
+		if (channel.starts_with("DIE_")) {
+			const auto die_end = channel.find('_', 4);
+			if (die_end == std::string_view::npos) return Cluster::None;
+			channel.remove_prefix(die_end + 1);
+		}
+		Cluster cluster = Cluster::None;
+		if (channel.starts_with("ECPM")) cluster = Cluster::Efficiency;
+		else if (channel.starts_with("PCPM")) cluster = Cluster::Performance;
+		else return Cluster::None;
+
+		//? Chips with several clusters of one type number them: "PCPM", "PCPM1". Skips "PCPM_IDLE".
+		channel.remove_prefix(4);
+		const bool numbered = std::ranges::all_of(channel, [](const char c) { return c >= '0' and c <= '9'; });
+		return numbered ? cluster : Cluster::None;
+	}
+
+	//? Residency weighted frequency summed over all clusters of one core type
+	struct FreqSum {
+		int64_t residency = 0;
+		double weighted = 0;
+
+		uint32_t average() const {
+			return residency > 0 ? static_cast<uint32_t>(weighted / static_cast<double>(residency)) : 0;
+		}
+	};
+
+	//? Add an IOReport channel sample to the sum of its core type, if it's a cpu cluster
 	//? Must be called with g_mutex held
-	void process_channel_sample(IOReportSampleRef sample, uint32_t& e_freq, uint32_t& p_freq) {
-		if (IOReportChannelGetFormat and IOReportChannelGetFormat(sample) != kIOReportFormatState)
-			return;
+	static void process_channel_sample(IOReportSampleRef sample, FreqSum& e_sum, FreqSum& p_sum) {
+		if (IOReportChannelGetFormat(sample) != kIOReportFormatState) return;
 
-		std::string channel = cfstring_to_string(IOReportChannelGetChannelName(sample));
-		bool is_ecpm = (channel == "ECPM"), is_pcpm = (channel == "PCPM");
-		if (not is_ecpm and not is_pcpm) return;
+		const auto cluster = parse_cluster(cfstring_to_string(IOReportChannelGetChannelName(sample)));
+		if (cluster == Cluster::None) return;
 
-		const auto& freq_table = is_ecpm ? g_ecpu_freqs : g_pcpu_freqs;
-		if (freq_table.empty()) return;
+		const auto& freq_table = cluster == Cluster::Efficiency ? g_ecpu_freqs : g_pcpu_freqs;
+		auto& sum = cluster == Cluster::Efficiency ? e_sum : p_sum;
 
-		int64_t total_residency = 0;
-		double weighted_freq = 0;
-
-		// Calculate weighted average frequency (matches powermetrics "HW active frequency")
-		for (int32_t s = 0; s < IOReportStateGetCount(sample); s++) {
-			int64_t residency = IOReportStateGetResidency(sample, s);
+		//? Matches powermetrics "HW active frequency"
+		const int32_t state_count = IOReportStateGetCount(sample);
+		for (int32_t s = 0; s < state_count; s++) {
+			const int64_t residency = IOReportStateGetResidency(sample, s);
 			if (residency <= 0) continue;
 
-			std::string name = cfstring_to_string(IOReportStateGetNameForIndex(sample, s));
-			if (name.empty() or name[0] != 'V') continue;
-			size_t p_pos = name.find('P');
-			if (p_pos == std::string::npos or p_pos <= 1) continue;
+			//? Active states are named "V<frequency index>P<n>", others are "IDLE" and "DOWN"
+			const std::string name = cfstring_to_string(IOReportStateGetNameForIndex(sample, s));
+			if (not name.starts_with('V')) continue;
+			size_t freq_idx = 0;
+			const auto [end, error] = std::from_chars(name.data() + 1, name.data() + name.size(), freq_idx);
+			if (error != std::errc{} or end == name.data() + name.size() or *end != 'P' or freq_idx >= freq_table.size()) continue;
 
-			try {
-				size_t freq_idx = static_cast<size_t>(std::stoi(name.substr(1, p_pos - 1)));
-				if (freq_idx < freq_table.size()) {
-					total_residency += residency;
-					weighted_freq += residency * freq_table[freq_idx];
-				}
-			} catch (const std::invalid_argument&) {
-				// Ignore: state name couldn't be parsed as integer
-			} catch (const std::out_of_range&) {
-				// Ignore: parsed value exceeded int range
-			}
-		}
-
-		if (total_residency > 0) {
-			(is_ecpm ? e_freq : p_freq) = static_cast<uint32_t>(weighted_freq / total_residency);
+			sum.residency += residency;
+			sum.weighted += static_cast<double>(residency) * freq_table[freq_idx];
 		}
 	}
 
@@ -357,7 +372,7 @@ namespace IOReport {
 		// RAII for current_sample
 		ScopedCFType scoped_sample(current_sample);
 
-		uint32_t e_freq = 0, p_freq = 0;
+		FreqSum e_sum, p_sum;
 
 		if (g_last_sample != nullptr) {
 			CFDictionaryRef delta = IOReportCreateSamplesDelta(g_last_sample, current_sample, nullptr);
@@ -373,7 +388,7 @@ namespace IOReport {
 					for (CFIndex i = 0; i < count; i++) {
 						IOReportSampleRef sample = (IOReportSampleRef)CFArrayGetValueAtIndex(channels, i);
 						if (sample != nullptr) {
-							process_channel_sample(sample, e_freq, p_freq);
+							process_channel_sample(sample, e_sum, p_sum);
 						}
 					}
 				}
@@ -388,7 +403,7 @@ namespace IOReport {
 		scoped_sample.release(); // Don't release, we store it
 		g_last_sample = current_sample;
 
-		return {e_freq, p_freq};
+		return {e_sum.average(), p_sum.average()};
 	}
 
 }

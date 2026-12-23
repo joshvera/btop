@@ -19,9 +19,15 @@ tab-size = 4
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 namespace IOReport {
+
+	enum class Cluster { None, Efficiency, Performance };
+
+	//* Get the core type of a "CPU Complex Performance States" channel, None if it isn't a cpu cluster
+	Cluster parse_cluster(std::string_view channel);
 
 	//* Initialize IOReport subscription for CPU stats
 	bool init();

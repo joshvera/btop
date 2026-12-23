@@ -16,6 +16,17 @@
 #include <gtest/gtest.h>
 #include "../src/osx/ioreport.hpp"
 
+TEST(IOReportTest, ParsesEveryClusterOfACoreType) {
+	using enum IOReport::Cluster;
+	EXPECT_EQ(IOReport::parse_cluster("ECPM"), Efficiency);
+	EXPECT_EQ(IOReport::parse_cluster("PCPM"), Performance);
+	//? M4 Max has two P clusters
+	EXPECT_EQ(IOReport::parse_cluster("PCPM1"), Performance);
+	EXPECT_EQ(IOReport::parse_cluster("DIE_1_PCPM1"), Performance);
+	for (const auto* other : {"", "PCPM_IDLE", "PCPM1_IDLE", "PCPU", "ECPU", "DIE_0", "GPUPH"})
+		EXPECT_EQ(IOReport::parse_cluster(other), None) << other;
+}
+
 // Test IOReport initialization and cleanup
 TEST(IOReportTest, InitAndCleanup) {
 	// Ensure clean state

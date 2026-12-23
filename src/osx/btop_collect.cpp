@@ -193,7 +193,6 @@ namespace Cpu {
 	string cpu_sensor;
 	vector<string> core_sensors;
 	std::unordered_map<int, int> core_mapping;
-	core_info cpu_core_info;
 }  // namespace Cpu
 
 namespace Mem {
@@ -794,7 +793,6 @@ namespace Shared {
 		Cpu::got_sensors = Cpu::get_sensors();
 		Cpu::core_mapping = Cpu::get_core_mapping();
 		Cpu::core_types = Cpu::get_core_types();
-		Cpu::cpu_core_info = Cpu::get_core_info();
 
 		//? Init for namespace Gpu
 	#ifdef GPU_SUPPORT
@@ -1061,40 +1059,11 @@ namespace Cpu {
 		return types;
 	}
 
-	auto get_core_info() -> core_info {
-		core_info info;
-		size_t size = sizeof(int);
-
-		// On Apple Silicon:
-		// - perflevel0 = Performance cores (P-cores)
-		// - perflevel1 = Efficiency cores (E-cores)
-		// Note: E-cores are enumerated FIRST (indices 0 to e_cores-1), P-cores SECOND
-		if (sysctlbyname("hw.perflevel0.physicalcpu", &info.p_cores, &size, nullptr, 0) != 0) {
-			info.p_cores = 0;
-		}
-
-		size = sizeof(int);
-		if (sysctlbyname("hw.perflevel1.physicalcpu", &info.e_cores, &size, nullptr, 0) != 0) {
-			info.e_cores = 0;
-		}
-
-		// Fallback: if detection fails (Intel Mac or error), treat all as P-cores
-		if (info.p_cores == 0 and info.e_cores == 0) {
-			info.p_cores = Shared::coreCount;
-		}
-
-		return info;
-	}
-
-	void update_core_frequencies() {
-		//? Initialize IOReport (handles double-init internally)
-		IOReport::init();
-
-		if (IOReport::is_available()) {
-			auto [e_freq, p_freq] = IOReport::get_cpu_frequencies();
-			cpu_core_info.e_freq_mhz = static_cast<int>(e_freq);
-			cpu_core_info.p_freq_mhz = static_cast<int>(p_freq);
-		}
+	static void update_core_frequencies() {
+		//? Only hybrid cpus have a P/E frequency split to show. init() is a no-op after the first call.
+		if (not has_core_clusters() or not IOReport::init()) return;
+		const auto [e_freq, p_freq] = IOReport::get_cpu_frequencies();
+		core_freqs = {.performance = static_cast<int>(p_freq), .efficiency = static_cast<int>(e_freq)};
 	}
 
 	class IOPSInfo_Wrap {
