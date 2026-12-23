@@ -80,12 +80,6 @@ namespace Cpu {
 					int intValue = val.bytes[0] * 256 + (unsigned char)val.bytes[1];
 					return static_cast<long long>(intValue / 256.0);
 				}
-				//? Apple Silicon reports thermal sensors as 32 bit floats
-				if (strcmp(val.dataType, DATATYPE_FLT) == 0 and val.dataSize == sizeof(float)) {
-					float floatValue;
-					memcpy(&floatValue, val.bytes, sizeof(floatValue));
-					return static_cast<long long>(floatValue);
-				}
 			}
 		}
 		return -1;
@@ -113,30 +107,22 @@ namespace Cpu {
 		return result;
 	}
 
-	//? Read an arbitrary temperature sensor by its four character SMC key
-	long long SMCConnection::getTempByKey(const char *key) {
-		UInt32Char_t key_buffer;
-		snprintf(key_buffer, sizeof(key_buffer), "%s", key);
-		return getSMCTemp(key_buffer);
-	}
+	std::optional<float> SMCConnection::readFloat(const std::string_view key) {
+		UInt32Char_t key_buffer{};
+		if (key.size() != sizeof(key_buffer) - 1) return std::nullopt;
+		key.copy(key_buffer, key.size());
 
-	float SMCConnection::getSMCFloat(char *key) {
 		SMCVal_t val;
-		kern_return_t result = SMCReadKey(key, &val);
-		if (result == kIOReturnSuccess and val.dataSize == sizeof(float)) {
-			if (strcmp(val.dataType, DATATYPE_FLT) == 0) {
-				// the key holds a plain IEEE-754 single in host byte order
-				float value;
-				memcpy(&value, val.bytes, sizeof(value));
-				return value;
-			}
-		}
-		return -1.0f;
+		if (SMCReadKey(key_buffer, &val) != kIOReturnSuccess) return std::nullopt;
+		if (val.dataSize != sizeof(float) or strcmp(val.dataType, DATATYPE_FLT) != 0) return std::nullopt;
+		//? the key holds a plain IEEE-754 single in host byte order
+		float value;
+		memcpy(&value, val.bytes, sizeof(value));
+		return value;
 	}
 
 	float SMCConnection::getSystemPower() {
-		char key[] = SMC_KEY_SYSTEM_TOTAL_POWER;
-		return getSMCFloat(key);
+		return readFloat(SMC_KEY_SYSTEM_TOTAL_POWER).value_or(-1.0f);
 	}
 
 	kern_return_t SMCConnection::SMCReadKey(UInt32Char_t key, SMCVal_t *val) {

@@ -24,7 +24,9 @@ tab-size = 4
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #define VERSION "0.01"
 
@@ -105,13 +107,13 @@ namespace Cpu {
 		virtual ~SMCConnection();
 
 		long long getTemp(int core);
-		long long getTempByKey(const char *key);
+		//* Read a 32 bit float ("flt ") key, empty if the key is missing or has another type
+		std::optional<float> readFloat(std::string_view key);
 		float getSystemPower();
 
 	   private:
 		kern_return_t SMCReadKey(UInt32Char_t key, SMCVal_t *val);
 		long long getSMCTemp(char *key);
-		float getSMCFloat(char *key);
 		kern_return_t SMCCall(int index, SMCKeyData_t *inputStructure, SMCKeyData_t *outputStructure);
 
 		io_connect_t conn;

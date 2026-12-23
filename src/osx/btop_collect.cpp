@@ -55,6 +55,8 @@ tab-size = 4
 #endif
 
 #include <cmath>
+#include <memory>
+#include <string_view>
 #include <fstream>
 #include <future>
 #include <mutex>
@@ -223,6 +225,11 @@ namespace Gpu {
 		CFDictionaryRef prev_sample = nullptr;
 		uint64_t prev_sample_time = 0;
 
+		//? SMC connection and keys of the GPU thermal sensors on this machine, set up at init.
+		//? Kept open since opening it costs about as much as reading all sensors.
+		std::unique_ptr<Cpu::SMCConnection> gpu_smc;
+		vector<string> gpu_temp_smc_keys;
+
 		//? GPU frequency table from DVFS
 		vector<uint32_t> gpu_freqs;
 
@@ -340,6 +347,8 @@ namespace Gpu {
 			if (prev_sample) { CFRelease(prev_sample); prev_sample = nullptr; }
 			if (ior_chan) { CFRelease(ior_chan); ior_chan = nullptr; }
 			if (ior_sub) { CFRelease((CFTypeRef)ior_sub); ior_sub = nullptr; }
+			gpu_temp_smc_keys.clear();
+			gpu_smc.reset();
 			initialized = false;
 			return true;
 		}
@@ -402,61 +411,50 @@ namespace Gpu {
 			return -1;
 		}
 
-		//? SMC keys of the GPU thermal sensors present on this machine, filled in at init
-		vector<string> gpu_temp_smc_keys;
-
 		//? Lowest plausible reading for a powered GPU sensor. Right after boot some sensors
 		//? transiently report a tiny uninitialized value before they track real die temps,
 		//? and Apple Silicon never actually idles this cold, so treat anything lower as invalid.
-		constexpr long long gpu_temp_min = 10;
-		constexpr long long gpu_temp_max = 150;
+		constexpr float gpu_temp_min = 10;
+		constexpr float gpu_temp_max = 150;
 
 		//? Probe the "Tg<cluster><sensor>" SMC keyspace for GPU thermal sensors.
 		//? Walking every SMC key through "#KEY" finds the same sensors, but costs around
 		//? 0.5s on an M4 Pro since the machine exposes over 3200 keys. Probing just the
 		//? GPU keyspace finds the same 22 sensors in about 0.07s.
-		//? Only done once at init since every probe is an IOKit call.
+		//? Sensors are picked by type and not by their current value, which can be invalid at init.
 		static void discover_gpu_temp_smc_keys() {
 			constexpr std::string_view clusters = "01234567";
 			constexpr std::string_view sensors = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
 			try {
-				Cpu::SMCConnection smc_conn;
-				for (const char cluster : clusters) {
-					for (const char sensor : sensors) {
-						const string key = fmt::format("Tg{}{}", cluster, sensor);
-						const long long temp = smc_conn.getTempByKey(key.c_str());
-						if (temp > gpu_temp_min and temp < gpu_temp_max)
-							gpu_temp_smc_keys.push_back(key);
-					}
-				}
+				gpu_smc = std::make_unique<Cpu::SMCConnection>();
 			}
 			catch (const std::runtime_error&) {
 				Logger::debug("Apple Silicon GPU: No SMC connection for temperature sensors");
+				return;
 			}
+			for (const char cluster : clusters) {
+				for (const char sensor : sensors) {
+					string key = fmt::format("Tg{}{}", cluster, sensor);
+					if (gpu_smc->readFloat(key).has_value())
+						gpu_temp_smc_keys.push_back(std::move(key));
+				}
+			}
+			Logger::debug("Apple Silicon GPU: Found {} SMC temperature sensors", gpu_temp_smc_keys.size());
 		}
 
 		//? Read GPU temperature from the SMC keys found at init, averaged over all sensors
 		//? to stay consistent with how the IOHID path above reports it
 		static long long get_gpu_temp_smc() {
-			if (gpu_temp_smc_keys.empty()) return -1;
-			try {
-				Cpu::SMCConnection smc_conn;
-				long long temp_sum = 0;
-				int temp_count = 0;
-				for (const auto& key : gpu_temp_smc_keys) {
-					const long long temp = smc_conn.getTempByKey(key.c_str());
-					if (temp > gpu_temp_min and temp < gpu_temp_max) {
-						temp_sum += temp;
-						temp_count++;
-					}
+			float temp_sum = 0;
+			int temp_count = 0;
+			for (const auto& key : gpu_temp_smc_keys) {
+				const auto temp = gpu_smc->readFloat(key);
+				if (temp and *temp > gpu_temp_min and *temp < gpu_temp_max) {
+					temp_sum += *temp;
+					temp_count++;
 				}
-				if (temp_count > 0)
-					return temp_sum / temp_count;
-				return -1;
 			}
-			catch (const std::runtime_error&) {
-				return -1;
-			}
+			return temp_count > 0 ? std::llround(temp_sum / temp_count) : -1;
 		}
 
 		template <bool is_init>
