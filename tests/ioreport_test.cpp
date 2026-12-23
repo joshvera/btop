@@ -27,6 +27,32 @@ TEST(IOReportTest, ParsesEveryClusterOfACoreType) {
 		EXPECT_EQ(IOReport::parse_cluster(other), None) << other;
 }
 
+TEST(IOReportTest, ParsesOnlyComponentTotals) {
+	using enum IOReport::Energy;
+	EXPECT_EQ(IOReport::parse_energy("CPU Energy"), Cpu);
+	EXPECT_EQ(IOReport::parse_energy("DIE_1_CPU Energy"), Cpu);
+	EXPECT_EQ(IOReport::parse_energy("GPU Energy"), Gpu);
+	EXPECT_EQ(IOReport::parse_energy("ANE0_1"), Ane);
+	for (const auto* other : {"", "ECPU", "PCPU10", "GPU SRAM", "DRAM", "DCS"})
+		EXPECT_EQ(IOReport::parse_energy(other), None) << other;
+}
+
+TEST(IOReportTest, PicksAReliablePowerSource) {
+	using IOReport::pick_power;
+	constexpr auto none = std::nullopt;
+	//? Up to macOS 26 a 0 of the energy model is an idle component
+	EXPECT_EQ(pick_power({none, 0.0}, 40.0, false), 0.0);
+	EXPECT_EQ(pick_power({none, 5.0}, none, false), 5.0);
+	EXPECT_EQ(pick_power({none, none}, 40.0, false), none);
+	//? From macOS 27 it can be frozen, or catch up in one sample
+	EXPECT_EQ(pick_power({none, 0.0}, 40.0, true), none);
+	EXPECT_EQ(pick_power({none, 5.0}, 40.0, true), 5.0);
+	EXPECT_EQ(pick_power({none, 617.0}, 7.0, true), none);
+	//? CLPC always wins, also with a valid 0
+	EXPECT_EQ(pick_power({0.0, 5.0}, 40.0, true), 0.0);
+	EXPECT_EQ(pick_power({15.0, 0.0}, 40.0, true), 15.0);
+}
+
 // Test IOReport initialization and cleanup
 TEST(IOReportTest, InitAndCleanup) {
 	// Ensure clean state
@@ -78,9 +104,9 @@ TEST(IOReportTest, FrequencyValuesAreSensible) {
 		GTEST_SKIP() << "IOReport not available on this system";
 	}
 
-	auto freqs = IOReport::get_cpu_frequencies();
-	uint32_t e_freq = freqs.first;
-	uint32_t p_freq = freqs.second;
+	const auto sample = IOReport::sample();
+	uint32_t e_freq = sample.e_freq_mhz;
+	uint32_t p_freq = sample.p_freq_mhz;
 
 	// Frequencies should either be 0 (no sample yet) or within reasonable bounds
 	// Apple Silicon CPUs run between ~600 MHz and ~4500 MHz
@@ -105,7 +131,7 @@ TEST(IOReportTest, GetCpuFrequenciesWhenNotAvailable) {
 	// Ensure cleanup
 	IOReport::cleanup();
 	
-	auto freqs = IOReport::get_cpu_frequencies();
-	EXPECT_EQ(freqs.first, 0u);
-	EXPECT_EQ(freqs.second, 0u);
+	const auto sample = IOReport::sample();
+	EXPECT_EQ(sample.e_freq_mhz, 0u);
+	EXPECT_EQ(sample.p_freq_mhz, 0u);
 }

@@ -407,6 +407,8 @@ protected:
 		Config::bools["show_core_type"] = true;
 		Config::bools["cpu_cluster_cores"] = true;
 		Config::bools["show_cpu_freq"] = true;
+		Config::bools["show_power"] = false;
+		Config::bools["show_fans"] = false;
 	}
 
 #ifdef __APPLE__
@@ -588,8 +590,13 @@ TEST_F(CpuDrawIntegrationTest, GroupedLayoutShowsEveryCoreOrFallsBack) {
 			for (int height = 24; height <= 84; height += 5) {
 				Term::width = width;
 				Term::height = height;
-				ApplyAppleSiliconConfig(p_cores, e_cores);
-				const auto cpu = CreateTestCpuInfo();
+				SetHybridCores(p_cores, e_cores);
+				const bool power = height % 2 == 0;
+				Config::bools["show_power"] = power;
+				Cpu::supports_power = power;
+				Draw::calcSizes();
+				auto cpu = CreateTestCpuInfo();
+				if (power) cpu.power = {.cpu = 13.4, .gpu = 0.32, .ane = 0.0, .system = 35.3};
 				const auto output = StripAnsi(Cpu::draw(cpu, {}, true, false));
 				const auto where = fmt::format("{}P+{}E at {}x{}", p_cores, e_cores, width, height);
 				if (output.find("P-CPU") == string::npos) {
@@ -609,6 +616,45 @@ TEST_F(CpuDrawIntegrationTest, GroupedLayoutShowsEveryCoreOrFallsBack) {
 	Config::strings["shown_boxes"] = old_boxes;
 	EXPECT_GT(grouped, 0);
 	EXPECT_GT(plain, 0);
+}
+
+TEST_F(CpuDrawIntegrationTest, ShowsPowerAndFans) {
+	const auto old_boxes = std::exchange(Config::strings["shown_boxes"], "cpu mem net proc");
+	const auto draw = [&](const int width, const int height, const Cpu::cpu_info& cpu) {
+		Term::width = width;
+		Term::height = height;
+		Draw::calcSizes();
+		TerminalBuffer screen(height, width);
+		screen.render(Cpu::box + Cpu::draw(cpu, {}, true, false));
+		string text;
+		for (const auto& line : screen.extractLines()) text += line + '\n';
+		return text;
+	};
+	SetHybridCores(12, 4);
+	Config::bools["show_power"] = true;
+	Config::bools["show_fans"] = true;
+	Cpu::supports_power = true;
+	auto cpu = CreateTestCpuInfo();
+	cpu.power = {.cpu = 13.4, .gpu = 0.32, .ane = 0.0, .system = 135.3};
+	cpu.fan_rpm = {4943, 5335};
+
+	auto text = draw(120, 40, cpu);
+	EXPECT_NE(text.find("PWR  CPU 13.4W  GPU 0.32W  ANE 0.00W  SYS  135W"), string::npos) << text;
+	EXPECT_NE(text.find("Fan 4943 5335 "), string::npos) << text;
+	EXPECT_NE(text.find("Load avg: 1.50 1.20 1.00"), string::npos) << text;
+
+	//? Unknown values are left out instead of shown as 0
+	cpu.power.ane.reset();
+	cpu.fan_rpm.clear();
+	text = draw(120, 40, cpu);
+	EXPECT_NE(text.find("PWR  CPU 13.4W  GPU 0.32W  SYS  135W"), string::npos) << text;
+	EXPECT_EQ(text.find("Fan"), string::npos) << text;
+
+	//? The line takes no room in a small terminal
+	EXPECT_EQ(draw(80, 24, cpu).find("PWR"), string::npos);
+
+	Config::strings["shown_boxes"] = old_boxes;
+	Cpu::supports_power = false;
 }
 
 INSTANTIATE_TEST_SUITE_P(

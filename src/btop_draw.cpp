@@ -550,6 +550,7 @@ namespace Cpu {
 	int b_x, b_y, b_width, b_height;
 	float max_observed_pwr = 1.0f;
 	bool grouped = false; //? P and E cores are drawn in separate groups, set by Draw::calcSizes()
+	bool power_row = false; //? There is a line for power by component, set by Draw::calcSizes()
 
 	int graph_up_height, graph_low_height;
 	int graph_up_width, graph_low_width;
@@ -576,7 +577,7 @@ namespace Cpu {
 		if (Runner::stopping) return "";
 		if (force_redraw) redraw = true;
 		bool show_temps = (Config::getB("check_temp") and got_sensors);
-		bool show_watts = (Config::getB("show_cpu_watts") and supports_watts);
+		bool show_watts = (Config::getB("show_cpu_watts") and supports_watts and not power_row);
 		auto single_graph = Config::getB("cpu_single_graph");
 		bool hide_cores = show_temps and (cpu_temp_only or not Config::getB("show_coretemp"));
 		const int extra_width = (hide_cores ? max(6, 6 * b_column_size) : (b_columns == 1 && !show_temps) ? 8 : 0);
@@ -905,7 +906,7 @@ namespace Cpu {
 		#ifdef GPU_SUPPORT
 		n_gpus_to_show = show_gpu ? (gpus.size() - (gpu_always ? 0 : Gpu::shown)) : 0;
 		#endif
-		max_row -= n_gpus_to_show;
+		max_row -= n_gpus_to_show + power_row;
 		
 		auto is_cpu_enabled = [&cpu](const std::int32_t num) -> bool {
 			return !cpu.active_cpus.has_value() || std::ranges::find(cpu.active_cpus.value(), num) != cpu.active_cpus.value().end();
@@ -1106,7 +1107,47 @@ namespace Cpu {
 			}
 
 			int len = load_avg_pre.size() + load_avg.size();
-			out += Mv::to(b_y + cy, b_x + 1) + string(max(b_width - len - 2, 0), ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
+			const int left_width = max(b_width - len - 2, 0);
+
+			//? Fan speeds, to the left of the load average if there is room for all of them
+			string fans;
+			if (Config::getB("show_fans") and not cpu.fan_rpm.empty()) {
+				fans = "Fan";
+				for (const auto& rpm : cpu.fan_rpm) fans += ' ' + to_string(rpm);
+				if (cmp_greater(fans.size() + 2, left_width)) fans.clear();
+			}
+			out += Mv::to(b_y + cy, b_x + 1) + Theme::c("main_fg");
+			if (not fans.empty()) out += Fx::b + fans.substr(0, 3) + Fx::ub + fans.substr(3);
+			out += string(left_width - fans.size(), ' ') + Fx::b + load_avg_pre + Fx::ub + load_avg;
+		}
+
+		//? Power by component, on the line above the load average
+		if (power_row) {
+			auto gpu_watts = cpu.power.gpu;
+		#ifdef GPU_SUPPORT
+			//? Same value as on the GPU line below
+			if (gpus.size() == 1 and gpus[0].supported_functions.pwr_usage) gpu_watts = gpus[0].pwr_usage / 1000.0;
+		#endif
+			struct Part { string_view label; std::optional<double> watts; };
+			vector<Part> parts = {{"CPU", cpu.power.cpu}, {"GPU", gpu_watts}, {"ANE", cpu.power.ane}, {"SYS", cpu.power.system}};
+			std::erase_if(parts, [](const Part& part) { return not part.watts.has_value(); });
+
+			//? Leave out what doesn't fit, the GPU first since it has its own line
+			constexpr int label_width = 3, part_width = 11;
+			for (const string_view label : {"GPU", "ANE", "CPU"}) {
+				if (label_width + part_width * static_cast<int>(parts.size()) <= b_width - 2) break;
+				std::erase_if(parts, [&](const Part& part) { return part.label == label; });
+			}
+
+			static double max_watts = 1;
+			out += Mv::to(b_y + b_height - 3 - n_gpus_to_show, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR" + Fx::ub;
+			for (const auto& part : parts) {
+				const double watts = clamp(*part.watts, 0.0, 999.0);
+				max_watts = max(max_watts, watts);
+				fmt::format_to(std::back_inserter(out), "  {}{} {}{:>4.{}f}{}W", Theme::c("main_fg"), part.label,
+					Theme::g("cached").at(static_cast<int>(watts / max_watts * 100)), watts, watts < 9.995 ? 2 : watts < 99.95 ? 1 : 0, Theme::c("main_fg"));
+			}
+			out += string(max(0, b_width - 2 - label_width - part_width * static_cast<int>(parts.size())), ' ');
 		}
 
 	#ifdef GPU_SUPPORT
@@ -2462,13 +2503,17 @@ namespace Draw {
 		#else
 			height = max(8, (int)ceil((double)Term::height * (trim(boxes) == "cpu" ? 100 : height_p) / 100));
 		#endif
+			//? The power line makes the box one line higher, unless it already fills the terminal
+			power_row = Config::getB("show_power") and supports_power and Term::height >= 30;
+			if (power_row and (Mem::shown or Net::shown or Proc::shown)) height++;
+
 			x = 1;
 			y = cpu_bottom ? Term::height - height + 1 : 1;
 
 		#ifdef GPU_SUPPORT
-			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - 5)));
+			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - power_row - 5)));
 		#else
-			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - 5)));
+			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - power_row - 5)));
 		#endif
 			if (b_columns * (21 + 12 * show_temp) < width - (width / 3)) {
 				b_column_size = 2;
@@ -2488,9 +2533,9 @@ namespace Draw {
 
 			if (b_column_size == 0) b_width = (8 + 6 * show_temp) * b_columns + 1;
 		#ifdef GPU_SUPPORT
-			const int extra_rows = gpus_extra_height;
+			const int extra_rows = gpus_extra_height + power_row;
 		#else
-			const int extra_rows = 0;
+			const int extra_rows = power_row;
 		#endif
 			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + extra_rows);
 
@@ -2499,7 +2544,7 @@ namespace Draw {
 			if (Config::getB("show_core_type") and Config::getB("cpu_cluster_cores") and has_core_clusters()) {
 				const int p_count = rng::count(core_types, CoreType::Performance);
 				const int e_count = rng::count(core_types, CoreType::Efficiency);
-				const int base_rows = 5 + extra_rows; //? borders, load average and the P-CPU and E-CPU headers
+				const int base_rows = 5 + extra_rows; //? borders, load average, and the P-CPU and E-CPU headers
 				for (int size = b_column_size; size >= 0 and not grouped; size--) {
 					const int column_width = size == 2 ? 21 + 12 * show_temp : size == 1 ? 15 + 6 * show_temp : 8 + 6 * show_temp;
 					for (int columns = b_columns; columns <= Shared::coreCount; columns++) {

@@ -1467,6 +1467,19 @@ show_coretemp = true
 #* Label cores as P (performance) or E (efficiency) instead of C on hybrid cpus.
 show_core_type = true
 
+#* Cluster P and E cores into separate sections on hybrid cpus.
+#* When enabled, P/E cores are shown in grouped blocks with their
+#* respective cluster frequency bars.
+#* Requires show_core_type to be enabled.
+#* Values: true, false
+cpu_cluster_cores = true
+
+#* Show a line with the power use of the CPU, GPU, Neural Engine and whole system in the cpu box. Apple Silicon only.
+show_power = true
+
+#* Show fan speeds in RPM next to the load average in the cpu box. macOS only.
+show_fans = true
+
 #* Set a custom mapping between core and coretemp, can be needed on certain cpus to get correct temperature for correct core.
 #* Use lm-sensors or similar to see which cores are reporting temperatures on your machine.
 #* Format "x:y" x=core with wrong temp, y=core with correct temp, use space as separator between multiple entries.

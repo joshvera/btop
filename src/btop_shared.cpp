@@ -36,6 +36,7 @@ namespace Cpu {
     std::optional<std::string> container_engine;
 	vector<CoreType> core_types;
 	core_type_freq core_freqs;
+	bool supports_power = false;
 
 	auto has_core_clusters() -> bool {
 		return core_types.size() == static_cast<size_t>(Shared::coreCount)

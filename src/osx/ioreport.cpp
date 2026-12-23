@@ -16,9 +16,9 @@ indent = tab
 tab-size = 4
 */
 
-/* IOReport CPU Frequency Monitoring for Apple Silicon
+/* IOReport CPU Frequency and Power Monitoring for Apple Silicon
 
-Provides sudoless CPU frequency monitoring via Apple's IOReport framework.
+Provides sudoless CPU frequency and power monitoring via Apple's IOReport framework.
 Library: /usr/lib/libIOReport.dylib
 
 We use the ECPM/PCPM/PCPM1/... channels from "CPU Stats" -> "CPU Complex Performance States"
@@ -30,18 +30,28 @@ frequency table index. The mapping is dynamic to handle variations across chip m
 
 Frequency calculation: weighted average of (residency × frequency) for each state.
 
+Power comes from energy counters. The "Energy Model" group has them on every macOS, but since
+macOS 27 its CPU and ANE counters can freeze at 0 and catch up in a single sample. The AppleCLPC
+driver has working ones that aren't listed, so their channels are built by hand, as in macmon
+(https://github.com/vladkens/macmon, MIT, see clpc.hpp).
+
 */
 
 #include "ioreport.hpp"
+#include "clpc.hpp"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <vector>
 #include <string>
+#include <utility>
 
 #if __MAC_OS_X_VERSION_MIN_REQUIRED < 120000
 #define kIOMainPortDefault kIOMasterPortDefault
@@ -62,6 +72,9 @@ static int32_t (*IOReportStateGetCount)(IOReportSampleRef) = nullptr;
 static int64_t (*IOReportStateGetResidency)(IOReportSampleRef, int32_t) = nullptr;
 static CFStringRef (*IOReportStateGetNameForIndex)(IOReportSampleRef, int32_t) = nullptr;
 static int (*IOReportChannelGetFormat)(IOReportSampleRef) = nullptr;
+static CFStringRef (*IOReportChannelGetGroup)(IOReportSampleRef) = nullptr;
+static CFStringRef (*IOReportChannelGetUnitLabel)(IOReportSampleRef) = nullptr;
+static int64_t (*IOReportSimpleGetIntegerValue)(IOReportSampleRef, int32_t) = nullptr;
 
 // IOReport format types
 enum {
@@ -88,6 +101,9 @@ namespace {
 
 	// Last sample for delta calculation
 	CFDictionaryRef g_last_sample = nullptr;
+	std::chrono::steady_clock::time_point g_last_sample_time;
+
+	int g_os_major = 0;
 
 	// Helper to convert CFString to std::string
 	std::string cfstring_to_string(CFStringRef str) {
@@ -217,24 +233,119 @@ namespace {
 		LOAD_SYM(IOReportStateGetResidency);
 		LOAD_SYM(IOReportStateGetNameForIndex);
 		LOAD_SYM(IOReportChannelGetFormat);
+		LOAD_SYM(IOReportChannelGetGroup);
+		LOAD_SYM(IOReportChannelGetUnitLabel);
+		LOAD_SYM(IOReportSimpleGetIntegerValue);
 		#undef LOAD_SYM
 
 		return IOReportCopyChannelsInGroup and IOReportCreateSubscription and
 		       IOReportCreateSamples and IOReportCreateSamplesDelta and
 		       IOReportChannelGetChannelName and IOReportChannelGetFormat and
 		       IOReportStateGetCount and IOReportStateGetResidency and
-		       IOReportStateGetNameForIndex;
+		       IOReportStateGetNameForIndex and IOReportChannelGetGroup and
+		       IOReportChannelGetUnitLabel and IOReportSimpleGetIntegerValue;
+	}
+
+	int get_os_major() {
+		char version[32] = {};
+		size_t size = sizeof(version) - 1;
+		int major = 0;
+		if (sysctlbyname("kern.osproductversion", version, &size, nullptr, 0) == 0)
+			std::from_chars(version, version + strlen(version), major);
+		return major;
+	}
+
+	void set_number(CFMutableDictionaryRef dict, CFStringRef key, const int64_t value) {
+		const ScopedCFType number(CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &value));
+		CFDictionarySetValue(dict, key, number.obj);
+	}
+
+	CFMutableDictionaryRef create_dict() {
+		return CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	}
+
+	//? Append a channel for an energy counter in nJ of an AppleCLPC driver
+	void append_clpc_channel(CFMutableArrayRef channels, const uint64_t driver, const int64_t id, CFStringRef name) {
+		//? IOReportTypes.h: simple integer, power category, one element
+		constexpr int64_t channel_type = 1LL | (2LL << 16) | (1LL << 32);
+		constexpr int64_t nanojoule = (3LL << 56) | (118LL << 32);
+
+		const CFMutableArrayRef legend = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+		const ScopedCFType scoped_legend(legend);
+		for (const int64_t value : {id, channel_type}) {
+			const ScopedCFType number(CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &value));
+			CFArrayAppendValue(legend, number.obj);
+		}
+		CFArrayAppendValue(legend, name);
+
+		const CFMutableDictionaryRef info = create_dict();
+		const ScopedCFType scoped_info(info);
+		set_number(info, CFSTR("IOReportChannelUnit"), nanojoule);
+
+		const CFMutableDictionaryRef channel = create_dict();
+		const ScopedCFType scoped_channel(channel);
+		set_number(channel, CFSTR("DriverID"), static_cast<int64_t>(driver));
+		CFDictionarySetValue(channel, CFSTR("DriverName"), CFSTR("AppleCLPC"));
+		CFDictionarySetValue(channel, CFSTR("IOReportGroupName"), CFSTR("CLPC"));
+		CFDictionarySetValue(channel, CFSTR("IOReportSubGroupName"), CFSTR("Energy Counters"));
+		CFDictionarySetValue(channel, CFSTR("IOReportChannelInfo"), info);
+		CFDictionarySetValue(channel, CFSTR("LegendChannel"), legend);
+		CFArrayAppendValue(channels, channel);
+	}
+
+	void append_clpc_channels(CFMutableArrayRef channels) {
+		if (g_os_major != Clpc::os_major) return;
+		io_iterator_t iterator = 0;
+		if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleCLPC"), &iterator) != kIOReturnSuccess) return;
+		const ScopedIOObject scoped_iter(iterator);
+
+		while (const io_object_t entry = IOIteratorNext(iterator)) {
+			const ScopedIOObject scoped_entry(entry);
+			uint64_t driver = 0;
+			if (IORegistryEntryGetRegistryEntryID(entry, &driver) != kIOReturnSuccess) continue;
+			const ScopedCFType bundle(IORegistryEntryCreateCFProperty(entry, CFSTR("CFBundleIdentifier"), kCFAllocatorDefault, 0));
+			if (bundle.obj == nullptr or CFGetTypeID(bundle.obj) != CFStringGetTypeID()) continue;
+
+			const auto keys = std::ranges::find(Clpc::keys, cfstring_to_string(static_cast<CFStringRef>(bundle.obj)), &Clpc::Keys::bundle);
+			if (keys == Clpc::keys.end()) continue;
+			append_clpc_channel(channels, driver, Clpc::channel_id(Clpc::cpu_index, keys->cpu), CFSTR("CPU Energy"));
+			append_clpc_channel(channels, driver, Clpc::channel_id(Clpc::gpu_index, keys->gpu), CFSTR("GPU Energy"));
+			append_clpc_channel(channels, driver, Clpc::channel_id(Clpc::ane_index, keys->ane), CFSTR("ANE"));
+		}
+	}
+
+	CFArrayRef get_channels(CFDictionaryRef dict) {
+		const CFTypeRef channels = dict == nullptr ? nullptr : CFDictionaryGetValue(dict, CFSTR("IOReportChannels"));
+		if (channels == nullptr or CFGetTypeID(channels) != CFArrayGetTypeID()) return nullptr;
+		return static_cast<CFArrayRef>(channels);
 	}
 
 	// Initialize IOReport subscription
 	bool init_subscription() {
-		CFMutableDictionaryRef cpu_chan = IOReportCopyChannelsInGroup(CFSTR("CPU Stats"), CFSTR("CPU Complex Performance States"), 0, 0, 0);
-		if (cpu_chan == nullptr) return false;
+		const ScopedCFType cpu_states(IOReportCopyChannelsInGroup(CFSTR("CPU Stats"), CFSTR("CPU Complex Performance States"), 0, 0, 0));
+		const ScopedCFType energy(IOReportCopyChannelsInGroup(CFSTR("Energy Model"), nullptr, 0, 0, 0));
+		const auto cpu_dict = static_cast<CFDictionaryRef>(cpu_states.obj);
+		const auto energy_dict = static_cast<CFDictionaryRef>(energy.obj);
+		if (cpu_dict == nullptr and energy_dict == nullptr) return false;
 
-		g_channels = cpu_chan;
+		const CFMutableArrayRef channels = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+		const ScopedCFType scoped_channels(channels);
+		if (const auto states = get_channels(cpu_dict))
+			CFArrayAppendArray(channels, states, CFRangeMake(0, CFArrayGetCount(states)));
+		if (const auto counters = get_channels(energy_dict)) {
+			for (CFIndex i = 0; i < CFArrayGetCount(counters); i++) {
+				const auto counter = static_cast<IOReportSampleRef>(CFArrayGetValueAtIndex(counters, i));
+				if (IOReport::parse_energy(cfstring_to_string(IOReportChannelGetChannelName(counter))) != IOReport::Energy::None)
+					CFArrayAppendValue(channels, counter);
+			}
+		}
+		append_clpc_channels(channels);
+
+		g_channels = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, cpu_dict != nullptr ? cpu_dict : energy_dict);
+		CFDictionarySetValue(g_channels, CFSTR("IOReportChannels"), channels);
 		g_subscription = IOReportCreateSubscription(nullptr, g_channels, &g_sub_channels, 0, nullptr);
 
-		return g_subscription != nullptr;
+		return g_subscription != nullptr and g_sub_channels != nullptr;
 	}
 }
 
@@ -279,11 +390,9 @@ namespace IOReport {
 			return false;
 		}
 
-		// Load frequency tables
-		if (not load_cpu_frequencies()) {
-			cleanup_internal();
-			return false;
-		}
+		// Frequencies stay unknown without the tables, power doesn't need them
+		load_cpu_frequencies();
+		g_os_major = get_os_major();
 
 		// Initialize subscription
 		if (not init_subscription()) {
@@ -323,6 +432,46 @@ namespace IOReport {
 		return numbered ? cluster : Cluster::None;
 	}
 
+	Energy parse_energy(std::string_view channel) {
+		//? "CPU Energy", on Ultra chips "DIE_0_CPU Energy". Per cluster and core counters have other names.
+		if (channel.ends_with("CPU Energy")) return Energy::Cpu;
+		if (channel == "GPU Energy") return Energy::Gpu;
+		//? "ANE", "ANE0" or "ANE0_1", depending on the chip
+		if (channel.starts_with("ANE")) return Energy::Ane;
+		return Energy::None;
+	}
+
+	std::optional<double> pick_power(const PowerSources& sources, const std::optional<double> system_watts, const bool model_freezes) {
+		if (sources.clpc.has_value() or not model_freezes) return sources.clpc.has_value() ? sources.clpc : sources.energy_model;
+		if (not sources.energy_model.has_value() or *sources.energy_model <= 0) return std::nullopt;
+		//? The margin is wide since the system total lags behind a load step
+		if (system_watts.value_or(0) > 0 and *sources.energy_model > 10 * *system_watts + 100) return std::nullopt;
+		return sources.energy_model;
+	}
+
+	//? Joules per unit of an energy counter, 0 if the unit is unknown
+	static double joules_per_unit(const std::string_view unit) {
+		if (unit.starts_with("nJ")) return 1e-9;
+		if (unit.starts_with("uJ") or unit.starts_with("\xc2\xb5J")) return 1e-6;
+		if (unit.starts_with("mJ")) return 1e-3;
+		return 0;
+	}
+
+	//? Add an energy counter to the power of its component
+	static void process_energy_sample(IOReportSampleRef sample, const double seconds, PowerSources& cpu, PowerSources& gpu, PowerSources& ane) {
+		const auto energy = parse_energy(cfstring_to_string(IOReportChannelGetChannelName(sample)));
+		if (energy == Energy::None) return;
+		const double unit = joules_per_unit(cfstring_to_string(IOReportChannelGetUnitLabel(sample)));
+		const int64_t value = IOReportSimpleGetIntegerValue(sample, 0);
+		//? Negative deltas are IOReport's invalid value or a counter reset
+		if (unit == 0 or value < 0) return;
+
+		auto& sources = energy == Energy::Cpu ? cpu : energy == Energy::Gpu ? gpu : ane;
+		const bool is_clpc = cfstring_to_string(IOReportChannelGetGroup(sample)) == "CLPC";
+		auto& watts = is_clpc ? sources.clpc : sources.energy_model;
+		watts = watts.value_or(0) + static_cast<double>(value) * unit / seconds;
+	}
+
 	//? Residency weighted frequency summed over all clusters of one core type
 	struct FreqSum {
 		int64_t residency = 0;
@@ -336,8 +485,6 @@ namespace IOReport {
 	//? Add an IOReport channel sample to the sum of its core type, if it's a cpu cluster
 	//? Must be called with g_mutex held
 	static void process_channel_sample(IOReportSampleRef sample, FreqSum& e_sum, FreqSum& p_sum) {
-		if (IOReportChannelGetFormat(sample) != kIOReportFormatState) return;
-
 		const auto cluster = parse_cluster(cfstring_to_string(IOReportChannelGetChannelName(sample)));
 		if (cluster == Cluster::None) return;
 
@@ -362,48 +509,40 @@ namespace IOReport {
 		}
 	}
 
-	std::pair<uint32_t, uint32_t> get_cpu_frequencies() {
+	Sample sample(const std::optional<double> system_watts) {
 		std::lock_guard<std::mutex> lock(g_mutex);
-		if (not g_available) return {0, 0};
+		if (not g_available) return {};
 
-		CFDictionaryRef current_sample = IOReportCreateSamples(g_subscription, g_sub_channels, nullptr);
-		if (current_sample == nullptr) return {0, 0};
+		const CFDictionaryRef current = IOReportCreateSamples(g_subscription, g_sub_channels, nullptr);
+		if (current == nullptr) return {};
+		const auto now = std::chrono::steady_clock::now();
+		const double seconds = std::chrono::duration<double>(now - g_last_sample_time).count();
+		const ScopedCFType previous(std::exchange(g_last_sample, current));
+		g_last_sample_time = now;
+		if (previous.obj == nullptr or seconds <= 0) return {};
 
-		// RAII for current_sample
-		ScopedCFType scoped_sample(current_sample);
+		const ScopedCFType delta(IOReportCreateSamplesDelta(static_cast<CFDictionaryRef>(previous.obj), current, nullptr));
+		// Manually iterate over IOReport channels (avoids Objective-C blocks for GCC compat)
+		const CFArrayRef channels = get_channels(static_cast<CFDictionaryRef>(delta.obj));
+		if (channels == nullptr) return {};
 
 		FreqSum e_sum, p_sum;
-
-		if (g_last_sample != nullptr) {
-			CFDictionaryRef delta = IOReportCreateSamplesDelta(g_last_sample, current_sample, nullptr);
-			if (delta != nullptr) {
-				ScopedCFType scoped_delta(delta);
-
-				// Manually iterate over IOReport channels (avoids Objective-C blocks for GCC compat)
-				// Validate type before casting to guard against IOReport API changes
-				CFTypeRef channels_ref = CFDictionaryGetValue(delta, CFSTR("IOReportChannels"));
-				if (channels_ref != nullptr and CFGetTypeID(channels_ref) == CFArrayGetTypeID()) {
-					CFArrayRef channels = (CFArrayRef)channels_ref;
-					CFIndex count = CFArrayGetCount(channels);
-					for (CFIndex i = 0; i < count; i++) {
-						IOReportSampleRef sample = (IOReportSampleRef)CFArrayGetValueAtIndex(channels, i);
-						if (sample != nullptr) {
-							process_channel_sample(sample, e_sum, p_sum);
-						}
-					}
-				}
-			}
-
-			// Release last sample as we will replace it with current
-			CFRelease(g_last_sample);
-			g_last_sample = nullptr;
+		PowerSources cpu, gpu, ane;
+		for (CFIndex i = 0; i < CFArrayGetCount(channels); i++) {
+			const auto channel = static_cast<IOReportSampleRef>(CFArrayGetValueAtIndex(channels, i));
+			if (channel == nullptr) continue;
+			if (IOReportChannelGetFormat(channel) == kIOReportFormatState) process_channel_sample(channel, e_sum, p_sum);
+			else process_energy_sample(channel, seconds, cpu, gpu, ane);
 		}
 
-		// Keep current_sample for next iteration
-		scoped_sample.release(); // Don't release, we store it
-		g_last_sample = current_sample;
-
-		return {e_sum.average(), p_sum.average()};
+		const bool model_freezes = g_os_major >= Clpc::os_major;
+		return {
+			.e_freq_mhz = e_sum.average(),
+			.p_freq_mhz = p_sum.average(),
+			.cpu_watts = pick_power(cpu, system_watts, model_freezes),
+			.gpu_watts = pick_power(gpu, system_watts, model_freezes),
+			.ane_watts = pick_power(ane, system_watts, model_freezes),
+		};
 	}
 
 }

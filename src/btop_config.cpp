@@ -188,6 +188,10 @@ namespace Config {
 								"#* Requires show_core_type to be enabled.\n"
 								"#* Values: true, false"},
 
+		{"show_power",			"#* Show a line with the power use of the CPU, GPU, Neural Engine and whole system in the cpu box. Apple Silicon only."},
+
+		{"show_fans",			"#* Show fan speeds in RPM next to the load average in the cpu box. macOS only."},
+
 		{"cpu_core_map",		"#* Set a custom mapping between core and coretemp, can be needed on certain cpus to get correct temperature for correct core.\n"
 								"#* Use lm-sensors or similar to see which cores are reporting temperatures on your machine.\n"
 								"#* Format \"x:y\" x=core with wrong temp, y=core with correct temp, use space as separator between multiple entries.\n"
@@ -358,7 +362,9 @@ namespace Config {
 		{"check_temp", true},
 		{"show_coretemp", true},
 		{"show_core_type", true},
-		{"cpu_cluster_cores", false},
+		{"cpu_cluster_cores", true},
+		{"show_power", true},
+		{"show_fans", true},
 		{"show_cpu_freq", true},
 		{"background_update", true},
 		{"mem_graphs", true},

@@ -1057,11 +1057,54 @@ namespace Cpu {
 		return types;
 	}
 
-	static void update_core_frequencies() {
-		//? Only hybrid cpus have a P/E frequency split to show. init() is a no-op after the first call.
-		if (not has_core_clusters() or not IOReport::init()) return;
-		const auto [e_freq, p_freq] = IOReport::get_cpu_frequencies();
-		core_freqs = {.performance = static_cast<int>(p_freq), .efficiency = static_cast<int>(e_freq)};
+	//? SMC connection for system power and fans, empty if this machine has no SMC. Kept open since opening it is slow.
+	static auto get_power_smc() -> SMCConnection* {
+		static const auto smc = []() -> std::unique_ptr<SMCConnection> {
+			try {
+				return std::make_unique<SMCConnection>();
+			} catch (const std::runtime_error& e) {
+				Logger::debug("No SMC connection for system power and fans: {}", e.what());
+				return nullptr;
+			}
+		}();
+		return smc.get();
+	}
+
+	//? Update core frequencies, power and fan speeds
+	static void update_power(cpu_info& cpu) {
+		cpu.power = {};
+		cpu.fan_rpm.clear();
+		if (auto* smc = get_power_smc()) {
+			static const auto fan_keys = [&] {
+				vector<string> keys;
+				for (int i = 0; i < 10; i++) {
+					auto key = fmt::format("F{}Ac", i);
+					if (smc->readFloat(key).has_value()) keys.push_back(std::move(key));
+				}
+				return keys;
+			}();
+			for (const auto& key : fan_keys) {
+				const auto rpm = smc->readFloat(key);
+				if (rpm and *rpm >= 0 and *rpm < 100'000) cpu.fan_rpm.push_back(static_cast<int>(*rpm));
+			}
+			const auto watts = smc->readFloat(SMC_KEY_SYSTEM_TOTAL_POWER);
+			if (watts and std::isfinite(*watts) and *watts > 0) cpu.power.system = *watts;
+		}
+
+		//? init() is a no-op after the first call
+		if (IOReport::init()) {
+			const auto sample = IOReport::sample(cpu.power.system);
+			core_freqs = {.performance = static_cast<int>(sample.p_freq_mhz), .efficiency = static_cast<int>(sample.e_freq_mhz)};
+			cpu.power.cpu = sample.cpu_watts;
+			cpu.power.gpu = sample.gpu_watts;
+			cpu.power.ane = sample.ane_watts;
+		}
+
+		if (cpu.power.cpu) {
+			supports_watts = true;
+			cpu.usage_watts = static_cast<float>(*cpu.power.cpu);
+		}
+		if (cpu.power.cpu or cpu.power.gpu or cpu.power.ane or cpu.power.system) supports_power = true;
 	}
 
 	class IOPSInfo_Wrap {
@@ -1191,8 +1234,7 @@ namespace Cpu {
 			return current_cpu;
 		auto &cpu = current_cpu;
 
-		//? Update P/E core frequencies
-		update_core_frequencies();
+		update_power(cpu);
 
 		if (getloadavg(cpu.load_avg.data(), cpu.load_avg.size()) < 0) {
 			Logger::error("failed to get load averages");
