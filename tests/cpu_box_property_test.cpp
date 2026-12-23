@@ -21,12 +21,14 @@
 //? in the rendering code - not just a simulator.
 //? ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cctype>
-#include <regex>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "btop_config.hpp"
@@ -42,8 +44,16 @@ using std::vector;
 
 //? Helper: Strip ANSI escape codes from a string
 string StripAnsi(const string& input) {
-	static const std::regex ansi_regex("\x1b\\[[0-9;]*[a-zA-Z]");
-	return std::regex_replace(input, ansi_regex, "");
+	string stripped;
+	stripped.reserve(input.size());
+	for (size_t i = 0; i < input.size(); i++) {
+		if (input[i] == '\x1b' and i + 1 < input.size() and input[i + 1] == '[') {
+			i += 2;
+			while (i < input.size() and std::isalpha(static_cast<unsigned char>(input[i])) == 0) i++;
+		}
+		else stripped.push_back(input[i]);
+	}
+	return stripped;
 }
 
 //? Virtual terminal buffer that renders cursor-positioned output to a 2D grid
@@ -416,7 +426,7 @@ protected:
 
 		// Per-core usage (8 cores)
 		for (int i = 0; i < Shared::coreCount; ++i) {
-			cpu.core_percent.push_back({20 + i * 5});
+			cpu.core_percent.push_back({std::min(20 + i * 5, 99)});
 		}
 
 		// Load average
@@ -566,6 +576,39 @@ TEST_P(CpuDrawAppleSiliconConfigTest, AppleSiliconLayoutHasExpectedContent) {
 	auto lines = term_buf.extractLines();
 	auto res = validator.Validate(lines);
 	EXPECT_TRUE(res) << cfg.name << ": " << res.error;
+}
+
+//? Grouping must never hide cores: either every core is drawn below its header, or the plain layout is used
+TEST_F(CpuDrawIntegrationTest, GroupedLayoutShowsEveryCoreOrFallsBack) {
+	//? The other boxes limit the height of the cpu box
+	const auto old_boxes = std::exchange(Config::strings["shown_boxes"], "cpu mem net proc");
+	int grouped = 0, plain = 0;
+	for (const auto& [p_cores, e_cores] : {std::pair{4, 4}, {12, 4}, {16, 8}}) {
+		for (int width = 80; width <= 240; width += 20) {
+			for (int height = 24; height <= 84; height += 5) {
+				Term::width = width;
+				Term::height = height;
+				ApplyAppleSiliconConfig(p_cores, e_cores);
+				const auto cpu = CreateTestCpuInfo();
+				const auto output = StripAnsi(Cpu::draw(cpu, {}, true, false));
+				const auto where = fmt::format("{}P+{}E at {}x{}", p_cores, e_cores, width, height);
+				if (output.find("P-CPU") == string::npos) {
+					EXPECT_EQ(output.find("E-CPU"), string::npos) << where;
+					plain++;
+					continue;
+				}
+				grouped++;
+				EXPECT_NE(output.find("E-CPU"), string::npos) << where;
+				for (int core = 0; core < p_cores + e_cores; core++) {
+					const auto label = (core < e_cores ? 'E' : 'P') + std::to_string(core) + ' ';
+					EXPECT_NE(output.find(label), string::npos) << where << " is missing " << label;
+				}
+			}
+		}
+	}
+	Config::strings["shown_boxes"] = old_boxes;
+	EXPECT_GT(grouped, 0);
+	EXPECT_GT(plain, 0);
 }
 
 INSTANTIATE_TEST_SUITE_P(

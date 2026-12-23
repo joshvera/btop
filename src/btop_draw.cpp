@@ -549,6 +549,7 @@ namespace Cpu {
 	int b_columns, b_column_size;
 	int b_x, b_y, b_width, b_height;
 	float max_observed_pwr = 1.0f;
+	bool grouped = false; //? P and E cores are drawn in separate groups, set by Draw::calcSizes()
 
 	int graph_up_height, graph_low_height;
 	int graph_up_width, graph_low_width;
@@ -805,10 +806,6 @@ namespace Cpu {
 			bat_pos = bat_len = 0;
 		}
 
-		//? Check if we should use clustered P/E layout
-		const auto& core_types = Cpu::core_types;
-		const bool has_clusters = Config::getB("show_core_type") and Config::getB("cpu_cluster_cores") and has_core_clusters();
-		
 		try {
 			//? Cpu/Gpu graphs
 			out += Fx::ub + Mv::to(y + 1, x + 1);
@@ -876,7 +873,7 @@ namespace Cpu {
 					+ Symbols::h_line * ((freq_range ? 17 : 7) - cpuHz.size())
 					+ Symbols::title_left + Fx::b + Theme::c("title") + cpuHz + Fx::ub + Theme::c("div_line") + Symbols::title_right;
 			//? Skip default CPU bar if we have P/E clusters - we'll draw P-CPU and E-CPU bars instead
-			if (not has_clusters) {
+			if (not grouped) {
 				out += Mv::to(b_y + 1, b_x + 1) + Theme::c("main_fg") + Fx::b + "CPU " + cpu_meter(safeVal(cpu.cpu_percent, "total"s).back())
 				+ Theme::g("cpu").at(clamp(safeVal(cpu.cpu_percent, "total"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(cpu.cpu_percent, "total"s).back()), 4) + Theme::c("main_fg") + '%';
 			if (show_temps) {
@@ -928,7 +925,7 @@ namespace Cpu {
 		};
 		
 		//? Core text and graphs
-		int cx = 0, cy = (has_clusters ? 0 : 1), cc = 0, core_width = (b_column_size == 0 ? 2 : 3);
+		int cx = 0, cy = (grouped ? 0 : 1), cc = 0, core_width = (b_column_size == 0 ? 2 : 3);
 		if (Shared::coreCount >= 100) core_width++;
 		
 		//? Helper lambda to draw a single core line
@@ -976,7 +973,7 @@ namespace Cpu {
 			out += Theme::c("div_line") + Symbols::v_line;
 		};
 		
-		if (has_clusters) {
+		if (grouped) {
 			//? ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 			//? P/E Core Layout (matches PR 1505)
 			//?	┌─────────────────────────┐
@@ -2489,67 +2486,36 @@ namespace Draw {
 				b_column_size = 0;
 			}
 
-			//? Check if clustering is enabled (for height calculation)
-			const auto& core_types = Cpu::core_types;
-			const bool cluster_enabled = Config::getB("show_core_type") and Config::getB("cpu_cluster_cores") and Cpu::has_core_clusters();
-			const int cluster_width_limit = width - width / 3;
-			const auto cluster_width = [&](const int columns) {
-				const int column_width = b_column_size == 2 ? 21 + 12 * show_temp
-					: b_column_size == 1 ? 15 + 6 * show_temp
-					: 8 + 6 * show_temp;
-				return b_column_size == 0 ? column_width * columns + 1 : column_width * columns - (columns - 1);
-			};
-			
 			if (b_column_size == 0) b_width = (8 + 6 * show_temp) * b_columns + 1;
-			#ifdef GPU_SUPPORT
-				if (cluster_enabled) {
-					//? Count P and E cores
-					int p_count = 0, e_count = 0;
-					for (auto t : core_types) {
-						if (t == CoreType::Performance) p_count++;
-						else if (t == CoreType::Efficiency) e_count++;
-					}
-					//? Adjust columns so both P and E sections fit vertically
-					const int available_rows = height - 5 - 2;  // -2 for P-CPU and E-CPU header bars
-					while (b_columns < Shared::coreCount) {
-						if (cluster_width(b_columns + 1) > cluster_width_limit) break;
-						int p_rows = (p_count + b_columns - 1) / b_columns;
-						int e_rows = (e_count + b_columns - 1) / b_columns;
-						if (p_rows + e_rows <= available_rows) break;
-						b_columns++;
-					}
-					//? Recalculate width after column adjustment
-					b_width = cluster_width(b_columns);
-					//? Calculate height: P rows + E rows + 2 headers + 4 base + GPU
-					int p_rows = (p_count + b_columns - 1) / b_columns;
-					int e_rows = (e_count + b_columns - 1) / b_columns;
-					b_height = min(height - 2, p_rows + e_rows + 4 + 1 + gpus_extra_height);
-				} else {
-					b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + gpus_extra_height);
-				}
-			#else
-				if (cluster_enabled) {
-					int p_count = 0, e_count = 0;
-					for (auto t : core_types) {
-						if (t == CoreType::Performance) p_count++;
-						else if (t == CoreType::Efficiency) e_count++;
-					}
-					const int available_rows = height - 5 - 2;
-					while (b_columns < Shared::coreCount) {
-						if (cluster_width(b_columns + 1) > cluster_width_limit) break;
-						int p_rows = (p_count + b_columns - 1) / b_columns;
-						int e_rows = (e_count + b_columns - 1) / b_columns;
-						if (p_rows + e_rows <= available_rows) break;
-						b_columns++;
-					}
-					b_width = cluster_width(b_columns);
-					int p_rows = (p_count + b_columns - 1) / b_columns;
-					int e_rows = (e_count + b_columns - 1) / b_columns;
-					b_height = min(height - 2, p_rows + e_rows + 4 + 1);
-				} else {
-					b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4);
-				}
+		#ifdef GPU_SUPPORT
+			const int extra_rows = gpus_extra_height;
+		#else
+			const int extra_rows = 0;
 		#endif
+			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + extra_rows);
+
+			//? Group P and E cores if all of them fit, trying the widest columns first
+			grouped = false;
+			if (Config::getB("show_core_type") and Config::getB("cpu_cluster_cores") and has_core_clusters()) {
+				const int p_count = rng::count(core_types, CoreType::Performance);
+				const int e_count = rng::count(core_types, CoreType::Efficiency);
+				const int base_rows = 5 + extra_rows; //? borders, load average and the P-CPU and E-CPU headers
+				for (int size = b_column_size; size >= 0 and not grouped; size--) {
+					const int column_width = size == 2 ? 21 + 12 * show_temp : size == 1 ? 15 + 6 * show_temp : 8 + 6 * show_temp;
+					for (int columns = b_columns; columns <= Shared::coreCount; columns++) {
+						const int columns_width = size == 0 ? column_width * columns + 1 : column_width * columns - (columns - 1);
+						if (columns_width > width - width / 3) break;
+						const int core_rows = (p_count + columns - 1) / columns + (e_count + columns - 1) / columns;
+						if (base_rows + core_rows > height - 2) continue;
+						grouped = true;
+						b_columns = columns;
+						b_column_size = size;
+						b_width = max(size == 2 ? 29 : 0, columns_width);
+						b_height = base_rows + core_rows;
+						break;
+					}
+				}
+			}
 
 			b_x = x + width - b_width - 1;
 			b_y = y + ceil((double)(height - 2) / 2) - ceil((double)b_height / 2) + 1;
