@@ -530,7 +530,7 @@ namespace Menu {
 				"and the whole system (SYS).",
 				"",
 				"Only on Apple Silicon, and when the terminal",
-				"has at least 30 lines."},
+				"has at least 33 lines."},
 			{"show_fans",
 				"Show fan speeds in the cpu box.",
 				"",

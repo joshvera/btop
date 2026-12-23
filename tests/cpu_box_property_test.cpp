@@ -419,6 +419,29 @@ protected:
 	}
 #endif
 
+	//? The signature of Cpu::draw() depends on GPU support
+	static string DrawCpu(const Cpu::cpu_info& cpu, bool force_redraw = true) {
+	#ifdef GPU_SUPPORT
+		return Cpu::draw(cpu, {}, force_redraw, false);
+	#else
+		return Cpu::draw(cpu, force_redraw, false);
+	#endif
+	}
+
+	//? Set the terminal size and boxes, then return the lines of the cpu box
+	static vector<string> DrawScreen(int width, int height, const Cpu::cpu_info& cpu, const string& boxes = "cpu mem net proc") {
+		const auto old_boxes = std::exchange(Config::strings["shown_boxes"], boxes);
+		Term::width = width;
+		Term::height = height;
+		Draw::calcSizes();
+		TerminalBuffer screen(height, width);
+		screen.render(Cpu::box + DrawCpu(cpu));
+		Config::strings["shown_boxes"] = old_boxes;
+		auto lines = screen.extractLines();
+		lines.resize(Cpu::height);
+		return lines;
+	}
+
 	// Create minimal cpu_info data for testing
 	Cpu::cpu_info CreateTestCpuInfo() {
 		Cpu::cpu_info cpu;
@@ -443,10 +466,9 @@ protected:
 // Test that the real Cpu::draw() produces output
 TEST_F(CpuDrawIntegrationTest, DrawProducesOutput) {
 	auto cpu = CreateTestCpuInfo();
-	vector<Gpu::gpu_info> gpus;  // empty
 
 	// Call the actual draw function
-	string output = Cpu::draw(cpu, gpus, true, false);
+	string output = DrawCpu(cpu);
 
 	// The draw function should produce output
 	EXPECT_FALSE(output.empty()) << "Cpu::draw should produce output";
@@ -458,9 +480,8 @@ TEST_F(CpuDrawIntegrationTest, DrawProducesOutput) {
 // Test that the box contains expected structural elements
 TEST_F(CpuDrawIntegrationTest, BoxHasStructuralElements) {
 	auto cpu = CreateTestCpuInfo();
-	vector<Gpu::gpu_info> gpus;
 
-	Cpu::draw(cpu, gpus, true, false);
+	DrawCpu(cpu);
 	string stripped = StripAnsi(Cpu::box);
 
 	// Box should have corner characters
@@ -552,9 +573,8 @@ TEST_P(CpuDrawAppleSiliconConfigTest, AppleSiliconLayoutHasExpectedContent) {
 	ApplyAppleSiliconConfig(cfg.p_cores, cfg.e_cores);
 
 	auto cpu = CreateTestCpuInfo();
-	vector<Gpu::gpu_info> gpus;
 
-	string output = Cpu::draw(cpu, gpus, true, false);
+	string output = DrawCpu(cpu);
 	string stripped = StripAnsi(output);
 
 	EXPECT_FALSE(output.empty()) << cfg.name << ": Cpu::draw should produce output";
@@ -597,7 +617,7 @@ TEST_F(CpuDrawIntegrationTest, GroupedLayoutShowsEveryCoreOrFallsBack) {
 				Draw::calcSizes();
 				auto cpu = CreateTestCpuInfo();
 				if (power) cpu.power = {.cpu = 13.4, .gpu = 0.32, .ane = 0.0, .system = 35.3};
-				const auto output = StripAnsi(Cpu::draw(cpu, {}, true, false));
+				const auto output = StripAnsi(DrawCpu(cpu));
 				const auto where = fmt::format("{}P+{}E at {}x{}", p_cores, e_cores, width, height);
 				if (output.find("P-CPU") == string::npos) {
 					EXPECT_EQ(output.find("E-CPU"), string::npos) << where;
@@ -618,27 +638,51 @@ TEST_F(CpuDrawIntegrationTest, GroupedLayoutShowsEveryCoreOrFallsBack) {
 	EXPECT_GT(plain, 0);
 }
 
-TEST_F(CpuDrawIntegrationTest, ShowsPowerAndFans) {
-	const auto old_boxes = std::exchange(Config::strings["shown_boxes"], "cpu mem net proc");
-	const auto draw = [&](const int width, const int height, const Cpu::cpu_info& cpu) {
-		Term::width = width;
-		Term::height = height;
-		Draw::calcSizes();
-		TerminalBuffer screen(height, width);
-		screen.render(Cpu::box + Cpu::draw(cpu, {}, true, false));
-		string text;
-		for (const auto& line : screen.extractLines()) text += line + '\n';
-		return text;
-	};
-	SetHybridCores(12, 4);
-	Config::bools["show_power"] = true;
-	Config::bools["show_fans"] = true;
-	Cpu::supports_power = true;
-	auto cpu = CreateTestCpuInfo();
-	cpu.power = {.cpu = 13.4, .gpu = 0.32, .ane = 0.0, .system = 135.3};
-	cpu.fan_rpm = {4943, 5335};
+class CpuPowerTest : public CpuDrawIntegrationTest {
+protected:
+	void SetUp() override {
+		CpuDrawIntegrationTest::SetUp();
+		SetHybridCores(12, 4);
+		Config::bools["show_power"] = true;
+		Config::bools["show_fans"] = true;
+		Config::bools["show_cpu_watts"] = true;
+		Cpu::supports_power = true;
+		Cpu::supports_watts = true;
+	}
 
-	auto text = draw(120, 40, cpu);
+	void TearDown() override {
+		Cpu::supports_power = false;
+		Cpu::supports_watts = false;
+		Cpu::got_sensors = false;
+		CpuDrawIntegrationTest::TearDown();
+	}
+
+	Cpu::cpu_info PowerInfo() {
+		auto cpu = CreateTestCpuInfo();
+		cpu.usage_watts = 13.4;
+		cpu.power = {.cpu = 13.4, .gpu = 0.32, .ane = 0.0, .system = 135.3};
+		cpu.fan_rpm = {4943, 5335};
+		cpu.temp.assign(Shared::coreCount + 1, {50});
+		cpu.temp_max = 100;
+		return cpu;
+	}
+
+	static string Join(const vector<string>& lines) {
+		string text;
+		for (const auto& line : lines) text += line + '\n';
+		return text;
+	}
+
+	static size_t Count(const string& text, const string& part) {
+		size_t count = 0;
+		for (auto pos = text.find(part); pos != string::npos; pos = text.find(part, pos + 1)) count++;
+		return count;
+	}
+};
+
+TEST_F(CpuPowerTest, ShowsPowerAndFans) {
+	auto cpu = PowerInfo();
+	auto text = Join(DrawScreen(120, 40, cpu));
 	EXPECT_NE(text.find("PWR  CPU 13.4W  GPU 0.32W  ANE 0.00W  SYS  135W"), string::npos) << text;
 	EXPECT_NE(text.find("Fan 4943 5335 "), string::npos) << text;
 	EXPECT_NE(text.find("Load avg: 1.50 1.20 1.00"), string::npos) << text;
@@ -646,15 +690,93 @@ TEST_F(CpuDrawIntegrationTest, ShowsPowerAndFans) {
 	//? Unknown values are left out instead of shown as 0
 	cpu.power.ane.reset();
 	cpu.fan_rpm.clear();
-	text = draw(120, 40, cpu);
+	text = Join(DrawScreen(120, 40, cpu));
 	EXPECT_NE(text.find("PWR  CPU 13.4W  GPU 0.32W  SYS  135W"), string::npos) << text;
 	EXPECT_EQ(text.find("Fan"), string::npos) << text;
+}
 
-	//? The line takes no room in a small terminal
-	EXPECT_EQ(draw(80, 24, cpu).find("PWR"), string::npos);
+//? Power and fans must neither break the borders nor cover a core, whatever fits
+TEST_F(CpuPowerTest, FitsInEverySize) {
+	bool all_parts = false, some_parts = false, fans = false, no_fans = false;
+	for (const bool temps : {false, true}) {
+		Cpu::got_sensors = temps;
+		Config::bools["check_temp"] = temps;
+		Config::bools["show_coretemp"] = temps;
+		for (const bool clusters : {false, true}) {
+			SetHybridCores(16, 8);
+			Config::bools["show_power"] = Config::bools["show_fans"] = true;
+			Config::bools["cpu_cluster_cores"] = clusters;
+			const auto cpu = PowerInfo();
+			for (int width = 60; width <= 200; width += 4) {
+				for (const int height : {24, 30, 33, 34, 40, 60}) {
+					const auto lines = DrawScreen(width, height, cpu);
+					const auto text = fmt::format("{}x{} temps {} clusters {}\n", width, height, temps, clusters) + Join(lines);
+					const auto drawn = StripAnsi(DrawCpu(cpu));
+					for (int core = 0; core < Shared::coreCount; core++) {
+						const auto label = (core < 8 ? 'E' : 'P') + std::to_string(core) + ' ';
+						if (drawn.find(label) != string::npos)
+							EXPECT_NE(text.find(label), string::npos) << label << "is covered in " << text;
+					}
+					for (int row = 1; row < Cpu::height - 1; row++)
+						EXPECT_TRUE(lines.at(row).ends_with("│")) << "row " << row << " of " << text;
+					for (const auto& line : lines) {
+						if (line.find("PWR ") != string::npos or line.find("Load avg") != string::npos or line.find("CPU ■") != string::npos)
+							EXPECT_TRUE(line.ends_with("││")) << line << " in " << text;
+					}
+					EXPECT_LE(Count(text, "13.4W"), 1u) << text;
+					if (text.find("PWR ") != string::npos) (text.find("ANE") != string::npos ? all_parts : some_parts) = true;
+					(text.find("Fan ") != string::npos ? fans : no_fans) = true;
+				}
+			}
+		}
+	}
+	EXPECT_TRUE(all_parts and some_parts and fans and no_fans);
+}
 
-	Config::strings["shown_boxes"] = old_boxes;
-	Cpu::supports_power = false;
+TEST_F(CpuPowerTest, RowGrowsTheBoxOnlyIfThereIsRoom) {
+	const auto cpu = PowerInfo();
+	for (const int height : {24, 30, 32, 33, 34, 40}) {
+		Config::bools["show_power"] = false;
+		DrawScreen(80, height, cpu);
+		const int cpu_height = Cpu::height, mem_height = Mem::height;
+		Config::bools["show_power"] = true;
+		const bool shown = Join(DrawScreen(80, height, cpu)).find("PWR ") != string::npos;
+		EXPECT_EQ(shown, height >= 33) << height;
+		EXPECT_EQ(Cpu::height, cpu_height + shown) << height;
+		if (mem_height >= Mem::min_height) EXPECT_GE(Mem::height, Mem::min_height) << height;
+	}
+}
+
+//? Without a GPU line the power row is the only place for GPU power
+TEST_F(CpuPowerTest, KeepsGpuPowerWithoutAGpuLine) {
+	Cpu::got_sensors = Config::bools["check_temp"] = Config::bools["show_coretemp"] = true;
+	auto cpu = PowerInfo();
+	bool dropped = false;
+	for (int width = 60; width <= 120; width += 2) {
+		const auto text = Join(DrawScreen(width, 40, cpu, "cpu"));
+		const bool ane = text.find("ANE") != string::npos;
+		dropped |= not ane;
+		if (ane) EXPECT_NE(text.find("GPU 0.32W"), string::npos) << text;
+	}
+	EXPECT_TRUE(dropped);
+}
+
+//? The first power reading can arrive after the box was drawn
+TEST_F(CpuPowerTest, LateCpuWattsKeepTheBorders) {
+	Config::bools["show_power"] = false;
+	Config::bools["cpu_cluster_cores"] = false;
+	Cpu::supports_watts = false;
+	const auto cpu = PowerInfo();
+	DrawScreen(80, 24, cpu);
+	TerminalBuffer screen(Term::height, Term::width);
+	screen.render(Cpu::box + DrawCpu(cpu));
+	for (const bool watts : {true, false}) {
+		Cpu::supports_watts = watts;
+		screen.render(DrawCpu(cpu, false));
+		const auto line = screen.extractLines().at(2);
+		EXPECT_EQ(line.find("13.4W") != string::npos, watts) << line;
+		EXPECT_TRUE(line.ends_with("││")) << line;
+	}
 }
 
 INSTANTIATE_TEST_SUITE_P(

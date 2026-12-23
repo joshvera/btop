@@ -14,6 +14,11 @@
 */
 
 #include <gtest/gtest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 #include "../src/osx/ioreport.hpp"
 
 TEST(IOReportTest, ParsesEveryClusterOfACoreType) {
@@ -104,23 +109,30 @@ TEST(IOReportTest, FrequencyValuesAreSensible) {
 		GTEST_SKIP() << "IOReport not available on this system";
 	}
 
-	const auto sample = IOReport::sample();
-	uint32_t e_freq = sample.e_freq_mhz;
-	uint32_t p_freq = sample.p_freq_mhz;
+	//? The first sample has nothing to compare to
+	const auto first = IOReport::sample();
+	EXPECT_EQ(first.e_freq_mhz, 0u);
+	EXPECT_EQ(first.p_freq_mhz, 0u);
+	EXPECT_FALSE(first.cpu_watts.has_value());
 
-	// Frequencies should either be 0 (no sample yet) or within reasonable bounds
-	// Apple Silicon CPUs run between ~600 MHz and ~4500 MHz
-	constexpr uint32_t MIN_FREQ = 500;
-	constexpr uint32_t MAX_FREQ = 9000;
-
-	if (e_freq > 0) {
-		EXPECT_GE(e_freq, MIN_FREQ) << "E-cluster frequency too low: " << e_freq << " MHz";
-		EXPECT_LE(e_freq, MAX_FREQ) << "E-cluster frequency too high: " << e_freq << " MHz";
+	//? Both core types have to run for a frequency, so give an idle machine some time
+	uint32_t e_freq = 0, p_freq = 0;
+	for (int i = 0; i < 20 and (e_freq == 0 or p_freq == 0); i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		const auto sample = IOReport::sample();
+		e_freq = std::max(e_freq, sample.e_freq_mhz);
+		p_freq = std::max(p_freq, sample.p_freq_mhz);
+		for (const auto& watts : {sample.cpu_watts, sample.gpu_watts, sample.ane_watts}) {
+			if (watts) {
+				EXPECT_GE(*watts, 0);
+				EXPECT_LT(*watts, 1000);
+			}
+		}
 	}
-
-	if (p_freq > 0) {
-		EXPECT_GE(p_freq, MIN_FREQ) << "P-cluster frequency too low: " << p_freq << " MHz";
-		EXPECT_LE(p_freq, MAX_FREQ) << "P-cluster frequency too high: " << p_freq << " MHz";
+	if (e_freq == 0 and p_freq == 0) GTEST_SKIP() << "No frequencies on this machine";
+	for (const auto freq : {e_freq, p_freq}) {
+		EXPECT_GE(freq, 500u);
+		EXPECT_LE(freq, 9000u);
 	}
 
 	IOReport::cleanup();

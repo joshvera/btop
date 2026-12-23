@@ -578,6 +578,9 @@ namespace Cpu {
 		if (force_redraw) redraw = true;
 		bool show_temps = (Config::getB("check_temp") and got_sensors);
 		bool show_watts = (Config::getB("show_cpu_watts") and supports_watts and not power_row);
+		//? The width of the cpu meter depends on it
+		static bool watts_drawn = false;
+		if (std::exchange(watts_drawn, show_watts) != show_watts) redraw = true;
 		auto single_graph = Config::getB("cpu_single_graph");
 		bool hide_cores = show_temps and (cpu_temp_only or not Config::getB("show_coretemp"));
 		const int extra_width = (hide_cores ? max(6, 6 * b_column_size) : (b_columns == 1 && !show_temps) ? 8 : 0);
@@ -1124,7 +1127,9 @@ namespace Cpu {
 		//? Power by component, on the line above the load average
 		if (power_row) {
 			auto gpu_watts = cpu.power.gpu;
+			bool gpu_has_line = false;
 		#ifdef GPU_SUPPORT
+			gpu_has_line = show_gpu or Gpu::shown > 0;
 			//? Same value as on the GPU line below
 			if (gpus.size() == 1 and gpus[0].supported_functions.pwr_usage) gpu_watts = gpus[0].pwr_usage / 1000.0;
 		#endif
@@ -1132,9 +1137,10 @@ namespace Cpu {
 			vector<Part> parts = {{"CPU", cpu.power.cpu}, {"GPU", gpu_watts}, {"ANE", cpu.power.ane}, {"SYS", cpu.power.system}};
 			std::erase_if(parts, [](const Part& part) { return not part.watts.has_value(); });
 
-			//? Leave out what doesn't fit, the GPU first since it has its own line
+			//? Leave out what doesn't fit, the GPU first if its power is also shown elsewhere
 			constexpr int label_width = 3, part_width = 11;
-			for (const string_view label : {"GPU", "ANE", "CPU"}) {
+			const auto drop_order = gpu_has_line ? array{"GPU", "ANE", "CPU"} : array{"ANE", "GPU", "CPU"};
+			for (const string_view label : drop_order) {
 				if (label_width + part_width * static_cast<int>(parts.size()) <= b_width - 2) break;
 				std::erase_if(parts, [&](const Part& part) { return part.label == label; });
 			}
@@ -2503,8 +2509,9 @@ namespace Draw {
 		#else
 			height = max(8, (int)ceil((double)Term::height * (trim(boxes) == "cpu" ? 100 : height_p) / 100));
 		#endif
-			//? The power line makes the box one line higher, unless it already fills the terminal
-			power_row = Config::getB("show_power") and supports_power and Term::height >= 30;
+			//? The power line makes the box one line higher, unless it already fills the terminal.
+			//? From 33 lines on that leaves the mem box its minimum height.
+			power_row = Config::getB("show_power") and supports_power and Term::height >= 33;
 			if (power_row and (Mem::shown or Net::shown or Proc::shown)) height++;
 
 			x = 1;

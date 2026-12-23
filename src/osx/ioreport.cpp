@@ -375,12 +375,12 @@ namespace IOReport {
 			dlclose(g_iokit_handle);
 			g_iokit_handle = nullptr;
 		}
-		g_initialized = false;
 		g_available = false;
 	}
 
 	bool init() {
 		std::lock_guard<std::mutex> lock(g_mutex);
+		//? Also remember a failure, since trying is slow and the result won't change
 		if (g_initialized) return g_available;
 		g_initialized = true;
 
@@ -407,6 +407,7 @@ namespace IOReport {
 	void cleanup() {
 		std::lock_guard<std::mutex> lock(g_mutex);
 		cleanup_internal();
+		g_initialized = false;
 	}
 
 	bool is_available() {

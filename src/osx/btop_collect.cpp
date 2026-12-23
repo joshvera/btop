@@ -229,6 +229,7 @@ namespace Gpu {
 		//? Kept open since opening it costs about as much as reading all sensors.
 		std::unique_ptr<Cpu::SMCConnection> gpu_smc;
 		vector<string> gpu_temp_smc_keys;
+		bool has_gpu_temp = false; //? There are sensors, even if they have no valid reading now
 
 		//? GPU frequency table from DVFS
 		vector<uint32_t> gpu_freqs;
@@ -497,10 +498,12 @@ namespace Gpu {
 
 				//? M3 and later expose no GPU named IOHID thermal sensor, so fall back to
 				//? reading the GPU SMC keys directly
-				if (get_gpu_temp_iohid() < 0) {
+				has_gpu_temp = get_gpu_temp_iohid() >= 0;
+				if (not has_gpu_temp) {
 					discover_gpu_temp_smc_keys();
-					gpus_slice[0].supported_functions.temp_info = not gpu_temp_smc_keys.empty();
+					has_gpu_temp = not gpu_temp_smc_keys.empty();
 				}
+				gpus_slice[0].supported_functions.temp_info = has_gpu_temp;
 
 				//? Seed deques so draw never calls .back() on an empty one before the first real sample
 				gpus_slice[0].gpu_percent.at("gpu-totals").push_back(0);
@@ -627,12 +630,19 @@ namespace Gpu {
 			}
 
 			//? GPU temperature
-			if (gpus_slice[0].supported_functions.temp_info and Config::getB("check_temp")) {
+			if (has_gpu_temp and Config::getB("check_temp")) {
 				long long temp = get_gpu_temp_iohid();
 				if (temp < 0)
 					temp = get_gpu_temp_smc();
 				if (temp > 0)
 					gpus_slice[0].temp.push_back(temp);
+
+				//? Sensors can have no valid reading, for example right after boot. Hide the temperature until they do.
+				if (gpus_slice[0].supported_functions.temp_info != (temp > 0)) {
+					gpus_slice[0].supported_functions.temp_info = temp > 0;
+					Cpu::redraw = true;
+					std::ranges::fill(Gpu::redraw, true);
+				}
 			}
 
 			//? Memory usage (unified memory — report system memory usage)
@@ -1091,7 +1101,7 @@ namespace Cpu {
 			if (watts and std::isfinite(*watts) and *watts > 0) cpu.power.system = *watts;
 		}
 
-		//? init() is a no-op after the first call
+		//? init() only does work in the first call
 		if (IOReport::init()) {
 			const auto sample = IOReport::sample(cpu.power.system);
 			core_freqs = {.performance = static_cast<int>(sample.p_freq_mhz), .efficiency = static_cast<int>(sample.e_freq_mhz)};
@@ -1100,10 +1110,8 @@ namespace Cpu {
 			cpu.power.ane = sample.ane_watts;
 		}
 
-		if (cpu.power.cpu) {
-			supports_watts = true;
-			cpu.usage_watts = static_cast<float>(*cpu.power.cpu);
-		}
+		supports_watts = cpu.power.cpu.has_value();
+		cpu.usage_watts = static_cast<float>(cpu.power.cpu.value_or(0));
 		if (cpu.power.cpu or cpu.power.gpu or cpu.power.ane or cpu.power.system) supports_power = true;
 	}
 
