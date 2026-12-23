@@ -506,6 +506,38 @@ namespace Menu {
 				"",
 				"Only works if check_temp is True and",
 				"the system is reporting core temps."},
+			{"show_core_type",
+				"Label cores by type on hybrid cpus.",
+				"",
+				"Shows P for performance cores and E for",
+				"efficiency cores instead of C.",
+				"",
+				"Only has an effect on cpus with both",
+				"core types (Intel P/E, ARM big.LITTLE)."},
+			{"cpu_cluster_cores",
+				"Cluster P and E cores into sections.",
+				"",
+				"Shows E-CPU and P-CPU headers with",
+				"average utilization bars, with cores",
+				"grouped under each.",
+				"",
+				"Requires show_core_type to be enabled."},
+			{"show_power",
+				"Show power use by component.",
+				"",
+				"Adds a line to the cpu box with the watts",
+				"used by the CPU, GPU, Neural Engine (ANE)",
+				"and the whole system (SYS).",
+				"",
+				"Only on Apple Silicon, and when the terminal",
+				"has at least 33 lines."},
+			{"show_fans",
+				"Show fan speeds in the cpu box.",
+				"",
+				"In RPM, to the left of the load average",
+				"if there is room.",
+				"",
+				"Only on macOS."},
 			{"cpu_core_map",
 				"Custom mapping between core and coretemp.",
 				"",
@@ -598,6 +630,17 @@ namespace Menu {
 				"Horizontally mirror the GPU graph.",
 				"",
 				"True or False."},
+		#ifdef __APPLE__
+			{"gpu_utilization_mode",
+				"Apple Silicon GPU utilization mode.",
+				"",
+				"\"active\" reports time outside idle states.",
+				"\"normalized\" also weights active time",
+				"by GPU frequency relative to its maximum.",
+				"",
+				"Normalized percentages are not directly",
+				"comparable to other tools' utilization."},
+		#endif
 			{"shown_gpus",
 				"Manually set which gpu vendors to show.",
 				"",
@@ -1348,6 +1391,9 @@ static int optionsMenu(const string& key) {
 		#ifdef GPU_SUPPORT
 			{"show_gpu_info", std::cref(Config::show_gpu_values)},
 			{"graph_symbol_gpu", std::cref(Config::valid_graph_symbols_def)},
+			#ifdef __APPLE__
+			{"gpu_utilization_mode", std::cref(Config::gpu_utilization_modes)},
+			#endif
 		#endif
 		};
 		auto tty_mode = Config::getB("tty_mode");
@@ -1364,6 +1410,8 @@ static int optionsMenu(const string& key) {
 		}
 		int retval = Changed;
 		bool recollect{};
+		bool no_update{};
+		bool cpu_redraw{};
 		bool screen_redraw{};
 		bool theme_refresh{};
 
@@ -1531,6 +1579,16 @@ static int optionsMenu(const string& key) {
 				}
 				else if (option == "base_10_sizes") {
 					recollect = true;
+				}
+				else if (is_in(option, "show_core_type", "cpu_cluster_cores")) {
+					//? Core types are cached at startup; redraw without collecting new samples.
+					//? Recompute layout only when the other option is enabled and P/E clusters exist.
+					no_update = true;
+					const std::string_view other = (option == "show_core_type" ? "cpu_cluster_cores" : "show_core_type");
+					if (not (Cpu::has_core_clusters() and Config::getB(other))) {
+						screen_redraw = false;
+						cpu_redraw = true;
+					}
 				}
 				else if (option == "save_config_on_exit" and not Config::getB("save_config_on_exit")) {
 					const bool old_write_new = Config::write_new;
@@ -1747,7 +1805,11 @@ static int optionsMenu(const string& key) {
 			recollect = true;
 		}
 		if (recollect) {
-			Runner::run("all", false, true);
+			Runner::run("all", no_update, true);
+			retval = NoChange;
+		}
+		else if (cpu_redraw and Cpu::shown) {
+			Runner::run("cpu", true, true);
 			retval = NoChange;
 		}
 

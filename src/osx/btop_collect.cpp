@@ -55,6 +55,8 @@ tab-size = 4
 #endif
 
 #include <cmath>
+#include <memory>
+#include <string_view>
 #include <fstream>
 #include <future>
 #include <mutex>
@@ -113,6 +115,7 @@ extern "C" {
 	IOHIDFloat IOHIDEventGetFloatValue(IOHIDEventRef event, int32_t field);
 }
 #endif // GPU_SUPPORT
+#include "ioreport.hpp"
 
 #if __MAC_OS_X_VERSION_MIN_REQUIRED < 120000
 #define kIOMainPortDefault kIOMasterPortDefault
@@ -221,6 +224,12 @@ namespace Gpu {
 		CFMutableDictionaryRef ior_chan = nullptr;
 		CFDictionaryRef prev_sample = nullptr;
 		uint64_t prev_sample_time = 0;
+
+		//? SMC connection and keys of the GPU thermal sensors on this machine, set up at init.
+		//? Kept open since opening it costs about as much as reading all sensors.
+		std::unique_ptr<Cpu::SMCConnection> gpu_smc;
+		vector<string> gpu_temp_smc_keys;
+		bool has_gpu_temp = false; //? There are sensors, even if they have no valid reading now
 
 		//? GPU frequency table from DVFS
 		vector<uint32_t> gpu_freqs;
@@ -339,6 +348,8 @@ namespace Gpu {
 			if (prev_sample) { CFRelease(prev_sample); prev_sample = nullptr; }
 			if (ior_chan) { CFRelease(ior_chan); ior_chan = nullptr; }
 			if (ior_sub) { CFRelease((CFTypeRef)ior_sub); ior_sub = nullptr; }
+			gpu_temp_smc_keys.clear();
+			gpu_smc.reset();
 			initialized = false;
 			return true;
 		}
@@ -401,6 +412,52 @@ namespace Gpu {
 			return -1;
 		}
 
+		//? Lowest plausible reading for a powered GPU sensor. Right after boot some sensors
+		//? transiently report a tiny uninitialized value before they track real die temps,
+		//? and Apple Silicon never actually idles this cold, so treat anything lower as invalid.
+		constexpr float gpu_temp_min = 10;
+		constexpr float gpu_temp_max = 150;
+
+		//? Probe the "Tg<cluster><sensor>" SMC keyspace for GPU thermal sensors.
+		//? Walking every SMC key through "#KEY" finds the same sensors, but costs around
+		//? 0.5s on an M4 Pro since the machine exposes over 3200 keys. Probing just the
+		//? GPU keyspace finds the same 22 sensors in about 0.07s.
+		//? Sensors are picked by type and not by their current value, which can be invalid at init.
+		static void discover_gpu_temp_smc_keys() {
+			constexpr std::string_view clusters = "01234567";
+			constexpr std::string_view sensors = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+			try {
+				gpu_smc = std::make_unique<Cpu::SMCConnection>();
+			}
+			catch (const std::runtime_error&) {
+				Logger::debug("Apple Silicon GPU: No SMC connection for temperature sensors");
+				return;
+			}
+			for (const char cluster : clusters) {
+				for (const char sensor : sensors) {
+					string key = fmt::format("Tg{}{}", cluster, sensor);
+					if (gpu_smc->readFloat(key).has_value())
+						gpu_temp_smc_keys.push_back(std::move(key));
+				}
+			}
+			Logger::debug("Apple Silicon GPU: Found {} SMC temperature sensors", gpu_temp_smc_keys.size());
+		}
+
+		//? Read GPU temperature from the SMC keys found at init, averaged over all sensors
+		//? to stay consistent with how the IOHID path above reports it
+		static long long get_gpu_temp_smc() {
+			float temp_sum = 0;
+			int temp_count = 0;
+			for (const auto& key : gpu_temp_smc_keys) {
+				const auto temp = gpu_smc->readFloat(key);
+				if (temp and *temp > gpu_temp_min and *temp < gpu_temp_max) {
+					temp_sum += *temp;
+					temp_count++;
+				}
+			}
+			return temp_count > 0 ? std::llround(temp_sum / temp_count) : -1;
+		}
+
 		template <bool is_init>
 		bool collect(gpu_info* gpus_slice) {
 			if (not initialized) return false;
@@ -426,7 +483,7 @@ namespace Gpu {
 				//? Supported functions
 				gpus_slice[0].supported_functions = {
 					.gpu_utilization = true,
-					.mem_utilization = true,
+					.mem_utilization = false,
 					.gpu_clock = not gpu_freqs.empty(),
 					.mem_clock = false,
 					.pwr_usage = true,
@@ -438,6 +495,20 @@ namespace Gpu {
 					.encoder_utilization = false,
 					.decoder_utilization = false
 				};
+
+				//? M3 and later expose no GPU named IOHID thermal sensor, so fall back to
+				//? reading the GPU SMC keys directly
+				has_gpu_temp = get_gpu_temp_iohid() >= 0;
+				if (not has_gpu_temp) {
+					discover_gpu_temp_smc_keys();
+					has_gpu_temp = not gpu_temp_smc_keys.empty();
+				}
+				gpus_slice[0].supported_functions.temp_info = has_gpu_temp;
+
+				//? Seed deques so draw never calls .back() on an empty one before the first real sample
+				gpus_slice[0].gpu_percent.at("gpu-totals").push_back(0);
+				gpus_slice[0].gpu_percent.at("gpu-pwr-totals").push_back(0);
+				gpus_slice[0].gpu_percent.at("gpu-vram-totals").push_back(0);
 			}
 
 			//? Take new IOReport sample and compute delta
@@ -466,6 +537,7 @@ namespace Gpu {
 			bool got_gpu_util = false;
 			double gpu_power_watts = 0;
 			bool got_gpu_power = false;
+			const bool normalize_gpu_utilization = Config::getS("gpu_utilization_mode") == "normalized";
 
 			long chan_count = CFArrayGetCount(channels);
 			for (long i = 0; i < chan_count; i++) {
@@ -483,6 +555,7 @@ namespace Gpu {
 
 					int64_t total_residency = 0;
 					int64_t active_residency = 0;
+					int64_t mapped_residency = 0;
 					double weighted_freq = 0;
 
 					//? Find offset past IDLE/OFF/DOWN states
@@ -499,12 +572,19 @@ namespace Gpu {
 						int64_t res = IOReportStateGetResidency(item, s);
 						active_residency += res;
 						int freq_idx = s - offset;
-						if (freq_idx < freq_count and active_residency > 0)
+						if (freq_idx < freq_count) {
 							weighted_freq += static_cast<double>(res) * gpu_freqs[freq_idx];
+							mapped_residency += res;
+						}
 					}
 
 					if (total_residency > 0) {
 						double usage_ratio = static_cast<double>(active_residency) / static_cast<double>(total_residency);
+						if (normalize_gpu_utilization and mapped_residency == active_residency and not gpu_freqs.empty()) {
+							const auto max_freq = *std::ranges::max_element(gpu_freqs);
+							if (max_freq > 0)
+								usage_ratio = weighted_freq / (static_cast<double>(total_residency) * max_freq);
+						}
 						gpu_utilization = clamp(static_cast<long long>(round(usage_ratio * 100.0)), 0ll, 100ll);
 						got_gpu_util = true;
 
@@ -538,7 +618,6 @@ namespace Gpu {
 			//? Store GPU utilization
 			if (got_gpu_util) {
 				gpus_slice[0].gpu_percent.at("gpu-totals").push_back(gpu_utilization);
-				gpus_slice[0].mem_utilization_percent.push_back(gpu_utilization);
 			}
 
 			//? Store power usage (convert W to mW)
@@ -551,10 +630,19 @@ namespace Gpu {
 			}
 
 			//? GPU temperature
-			if (gpus_slice[0].supported_functions.temp_info and Config::getB("check_temp")) {
+			if (has_gpu_temp and Config::getB("check_temp")) {
 				long long temp = get_gpu_temp_iohid();
+				if (temp < 0)
+					temp = get_gpu_temp_smc();
 				if (temp > 0)
 					gpus_slice[0].temp.push_back(temp);
+
+				//? Sensors can have no valid reading, for example right after boot. Hide the temperature until they do.
+				if (gpus_slice[0].supported_functions.temp_info != (temp > 0)) {
+					gpus_slice[0].supported_functions.temp_info = temp > 0;
+					Cpu::redraw = true;
+					std::ranges::fill(Gpu::redraw, true);
+				}
 			}
 
 			//? Memory usage (unified memory — report system memory usage)
@@ -678,7 +766,7 @@ namespace Shared {
 
 		mach_timebase_info_data_t convf;
 		if (mach_timebase_info(&convf) == KERN_SUCCESS) {
-			machTck = convf.numer / convf.denom;
+			machTck = static_cast<double>(convf.numer) / convf.denom;
 		} else {
 			Logger::warning("Could not get mach clock tick conversion factor. Defaulting to 100, processes cpu usage might be incorrect.");
 			machTck = 100;
@@ -712,6 +800,7 @@ namespace Shared {
 		Cpu::cpuName = Cpu::get_cpuName();
 		Cpu::got_sensors = Cpu::get_sensors();
 		Cpu::core_mapping = Cpu::get_core_mapping();
+		Cpu::core_types = Cpu::get_core_types();
 
 		//? Init for namespace Gpu
 	#ifdef GPU_SUPPORT
@@ -957,6 +1046,75 @@ namespace Cpu {
 		return core_map;
 	}
 
+	auto get_core_types() -> vector<CoreType> {
+		int p_cores = 0, e_cores = 0;
+		size_t size = sizeof(int);
+
+		//? On Apple Silicon: perflevel0 = Performance cores, perflevel1 = Efficiency cores
+		//? E-cores are enumerated first (indices 0 to e_cores-1), P-cores second
+		if (sysctlbyname("hw.perflevel0.physicalcpu", &p_cores, &size, nullptr, 0) != 0) p_cores = 0;
+		size = sizeof(int);
+		if (sysctlbyname("hw.perflevel1.physicalcpu", &e_cores, &size, nullptr, 0) != 0) e_cores = 0;
+
+		//? Not a hybrid Apple Silicon CPU (Intel Mac or detection failed)
+		if (p_cores == 0 or e_cores == 0) return {};
+
+		vector<CoreType> types(Shared::coreCount, CoreType::Unknown);
+		for (int i = 0; i < e_cores and i < Shared::coreCount; i++) types[i] = CoreType::Efficiency;
+		for (int i = e_cores; i < e_cores + p_cores and i < Shared::coreCount; i++) types[i] = CoreType::Performance;
+
+		Logger::debug("Hybrid Apple Silicon cpu: {} performance and {} efficiency cores", p_cores, e_cores);
+		return types;
+	}
+
+	//? SMC connection for system power and fans, empty if this machine has no SMC. Kept open since opening it is slow.
+	static auto get_power_smc() -> SMCConnection* {
+		static const auto smc = []() -> std::unique_ptr<SMCConnection> {
+			try {
+				return std::make_unique<SMCConnection>();
+			} catch (const std::runtime_error& e) {
+				Logger::debug("No SMC connection for system power and fans: {}", e.what());
+				return nullptr;
+			}
+		}();
+		return smc.get();
+	}
+
+	//? Update core frequencies, power and fan speeds
+	static void update_power(cpu_info& cpu) {
+		cpu.power = {};
+		cpu.fan_rpm.clear();
+		if (auto* smc = get_power_smc()) {
+			static const auto fan_keys = [&] {
+				vector<string> keys;
+				for (int i = 0; i < 10; i++) {
+					auto key = fmt::format("F{}Ac", i);
+					if (smc->readFloat(key).has_value()) keys.push_back(std::move(key));
+				}
+				return keys;
+			}();
+			for (const auto& key : fan_keys) {
+				const auto rpm = smc->readFloat(key);
+				if (rpm and *rpm >= 0 and *rpm < 100'000) cpu.fan_rpm.push_back(static_cast<int>(*rpm));
+			}
+			const auto watts = smc->readFloat(SMC_KEY_SYSTEM_TOTAL_POWER);
+			if (watts and std::isfinite(*watts) and *watts > 0) cpu.power.system = *watts;
+		}
+
+		//? init() only does work in the first call
+		if (IOReport::init()) {
+			const auto sample = IOReport::sample(cpu.power.system);
+			core_freqs = {.performance = static_cast<int>(sample.p_freq_mhz), .efficiency = static_cast<int>(sample.e_freq_mhz)};
+			cpu.power.cpu = sample.cpu_watts;
+			cpu.power.gpu = sample.gpu_watts;
+			cpu.power.ane = sample.ane_watts;
+		}
+
+		supports_watts = cpu.power.cpu.has_value();
+		cpu.usage_watts = static_cast<float>(cpu.power.cpu.value_or(0));
+		if (cpu.power.cpu or cpu.power.gpu or cpu.power.ane or cpu.power.system) supports_power = true;
+	}
+
 	class IOPSInfo_Wrap {
 		CFTypeRef data;
 	public:
@@ -973,12 +1131,48 @@ namespace Cpu {
 		~IOPSList_Wrap() { CFRelease(data); }
 	};
 
+	//? Read power draw from the battery's own gauge. Unlike the SMC this also works on
+	//? Intel Macs and while charging, but AppleSmartBatteryManager only refreshes it
+	//? about once a minute, so it is used as a fallback rather than the primary source.
+	auto get_battery_watts_iokit() -> float {
+		//? matching dictionary ownership is consumed by IOServiceGetMatchingService
+		IORef battery(IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery")));
+		if (not battery.get()) return -1;
+
+		CFMutableDictionaryRef props_raw = nullptr;
+		if (IORegistryEntryCreateCFProperties(battery, &props_raw, kCFAllocatorDefault, 0) != kIOReturnSuccess or not props_raw)
+			return -1;
+		CFRef<CFMutableDictionaryRef> props(props_raw);
+
+		CFNumberRef amperage_ref = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("InstantAmperage"));
+		if (not amperage_ref) amperage_ref = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("Amperage"));
+		CFNumberRef voltage_ref = (CFNumberRef)CFDictionaryGetValue(props, CFSTR("Voltage"));
+		if (not amperage_ref or not voltage_ref) return -1;
+
+		long long amperage = 0, voltage = 0;
+		CFNumberGetValue(amperage_ref, kCFNumberLongLongType, &amperage);
+		CFNumberGetValue(voltage_ref, kCFNumberLongLongType, &voltage);
+
+		//? mA * mV gives uW. The sign of the current only says which way the charge is
+		//? flowing, and the drawing code has the charging status already.
+		const double watts = std::abs(static_cast<double>(amperage) * static_cast<double>(voltage)) / 1'000'000.0;
+
+		//? rdar://15394253 has the gauge sign extending the current to 16 bits instead of
+		//? 64, which turns a small drain into a reading of around 65000 mA. Nothing with a
+		//? laptop battery draws hundreds of watts, so discard rather than display that.
+		if (watts > 200.0) return -1;
+
+		return static_cast<float>(watts);
+	}
+
 	auto get_battery() -> tuple<int, float, long, string> {
 		if (not has_battery) return {0, 0, 0, ""};
 
 		uint32_t percent = -1;
 		long seconds = -1;
+		float watts = -1;
 		string status = "discharging";
+		bool on_battery = false;
 		IOPSInfo_Wrap ps_info{};
 		if (ps_info()) {
 			IOPSList_Wrap one_ps_descriptor(ps_info());
@@ -986,16 +1180,12 @@ namespace Cpu {
 				if (CFArrayGetCount(one_ps_descriptor())) {
 					CFDictionaryRef one_ps = IOPSGetPowerSourceDescription(ps_info(), CFArrayGetValueAtIndex(one_ps_descriptor(), 0));
 					has_battery = true;
-					CFNumberRef remaining = (CFNumberRef)CFDictionaryGetValue(one_ps, CFSTR(kIOPSTimeToEmptyKey));
-					int32_t estimatedMinutesRemaining;
-					if (remaining) {
-						CFNumberGetValue(remaining, kCFNumberSInt32Type, &estimatedMinutesRemaining);
-						seconds = estimatedMinutesRemaining * 60;
-					}
 					CFNumberRef charge = (CFNumberRef)CFDictionaryGetValue(one_ps, CFSTR(kIOPSCurrentCapacityKey));
 					if (charge) {
 						CFNumberGetValue(charge, kCFNumberSInt32Type, &percent);
 					}
+					CFStringRef power_state = (CFStringRef)CFDictionaryGetValue(one_ps, CFSTR(kIOPSPowerSourceStateKey));
+					on_battery = power_state and CFStringCompare(power_state, CFSTR(kIOPSBatteryPowerValue), 0) == kCFCompareEqualTo;
 					CFBooleanRef charging = (CFBooleanRef)CFDictionaryGetValue(one_ps, CFSTR(kIOPSIsChargingKey));
 					if (charging) {
 						bool isCharging = CFBooleanGetValue(charging);
@@ -1006,6 +1196,17 @@ namespace Cpu {
 					if (percent == 100) {
 						status = "full";
 					}
+					//? macOS reports the estimate under a different key depending on which way
+					//? the battery is going, and -1 while it has not settled on one yet
+					const CFStringRef time_key = (status == "charging")
+						? CFSTR(kIOPSTimeToFullChargeKey)
+						: CFSTR(kIOPSTimeToEmptyKey);
+					CFNumberRef remaining = (CFNumberRef)CFDictionaryGetValue(one_ps, time_key);
+					if (remaining) {
+						int32_t mins;
+						CFNumberGetValue(remaining, kCFNumberSInt32Type, &mins);
+						if (mins > 0) seconds = mins * 60;
+					}
 				} else {
 					has_battery = false;
 				}
@@ -1013,13 +1214,35 @@ namespace Cpu {
 				has_battery = false;
 			}
 		}
-		return {percent, -1, seconds, status};
+
+		//? Get power draw. Prefer the SMC while running on battery: it reports total system
+		//? power, which is what the battery is being drained at when nothing else feeds the
+		//? machine, and it updates every refresh. On AC, or where the SMC key is missing,
+		//? fall back to the battery gauge.
+		if (on_battery) {
+			try {
+				SMCConnection smcCon;
+				const float power = smcCon.getSystemPower();
+				if (std::isfinite(power) and power >= 0.0f) {
+					watts = power;
+				}
+			} catch (std::runtime_error &e) {
+				Logger::debug("SMC system power unavailable: {}", e.what());
+			}
+		}
+		if (watts < 0) {
+			watts = get_battery_watts_iokit();
+		}
+
+		return {percent, watts, seconds, status};
 	}
 
 	auto collect(bool no_update) -> cpu_info & {
 		if (Runner::stopping or (no_update and not current_cpu.cpu_percent.at("total").empty()))
 			return current_cpu;
 		auto &cpu = current_cpu;
+
+		update_power(cpu);
 
 		if (getloadavg(cpu.load_avg.data(), cpu.load_avg.size()) < 0) {
 			Logger::error("failed to get load averages");
@@ -1249,10 +1472,14 @@ namespace Mem {
 		vm_statistics64 p;
 		mach_msg_type_number_t info_size = HOST_VM_INFO64_COUNT;
 		if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&p, &info_size) == 0) {
-			mem.stats.at("free") = p.free_count * Shared::pageSize;
-			mem.stats.at("cached") = p.external_page_count * Shared::pageSize;
-			mem.stats.at("used") = (p.active_count + p.wire_count) * Shared::pageSize;
-			mem.stats.at("available") = Shared::totalMem - mem.stats.at("used");
+			//? Used is all memory that is neither free nor reclaimable file cache: app, wired, compressed and firmware reserved memory
+			const int64_t total = Shared::totalMem;
+			const int64_t free_bytes = clamp<int64_t>(((int64_t)p.free_count - p.speculative_count) * Shared::pageSize, 0, total);
+			const int64_t cached_bytes = clamp<int64_t>(((int64_t)p.external_page_count + p.purgeable_count) * Shared::pageSize, 0, total - free_bytes);
+			mem.stats.at("free") = free_bytes;
+			mem.stats.at("cached") = cached_bytes;
+			mem.stats.at("used") = total - free_bytes - cached_bytes;
+			mem.stats.at("available") = free_bytes + cached_bytes;
 		}
 
 		int mib[2] = {CTL_VM, VM_SWAPUSAGE};
@@ -1879,6 +2106,11 @@ namespace Proc {
 						new_proc.threads = pti.pti_threadnum;
 						new_proc.mem = pti.pti_resident_size;
 						cpu_t = pti.pti_total_user + pti.pti_total_system;
+
+						//? Physical footprint is what Activity Monitor and top report, resident size counts shared pages in every process
+						rusage_info_v2 rusage;
+						if (proc_pid_rusage(new_proc.pid, RUSAGE_INFO_V2, (rusage_info_t *)&rusage) == 0)
+							new_proc.mem = rusage.ri_phys_footprint;
 
 						if (new_proc.cpu_t == 0) new_proc.cpu_t = cpu_t;
 					} else {

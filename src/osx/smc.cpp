@@ -107,6 +107,24 @@ namespace Cpu {
 		return result;
 	}
 
+	std::optional<float> SMCConnection::readFloat(const std::string_view key) {
+		UInt32Char_t key_buffer{};
+		if (key.size() != sizeof(key_buffer) - 1) return std::nullopt;
+		key.copy(key_buffer, key.size());
+
+		SMCVal_t val;
+		if (SMCReadKey(key_buffer, &val) != kIOReturnSuccess) return std::nullopt;
+		if (val.dataSize != sizeof(float) or strcmp(val.dataType, DATATYPE_FLT) != 0) return std::nullopt;
+		//? the key holds a plain IEEE-754 single in host byte order
+		float value;
+		memcpy(&value, val.bytes, sizeof(value));
+		return value;
+	}
+
+	float SMCConnection::getSystemPower() {
+		return readFloat(SMC_KEY_SYSTEM_TOTAL_POWER).value_or(-1.0f);
+	}
+
 	kern_return_t SMCConnection::SMCReadKey(UInt32Char_t key, SMCVal_t *val) {
 		kern_return_t result;
 		SMCKeyData_t inputStructure;

@@ -209,6 +209,7 @@ namespace Cpu {
 	extern string box;
 	extern int x, y, width, height, min_width, min_height;
 	extern bool shown, redraw, got_sensors, cpu_temp_only, has_battery, supports_watts;
+	extern bool supports_power; //? cpu_info.power has readings
 	extern string cpuName, cpuHz;
 	extern vector<string> available_fields;
 	extern vector<string> available_sensors;
@@ -235,6 +236,12 @@ namespace Cpu {
 		array<double, 3> load_avg;
 		float usage_watts = 0;
 		std::optional<std::vector<std::int32_t>> active_cpus;
+
+		//* Power of the main components in watts, empty when unavailable
+		struct {
+			std::optional<double> cpu, gpu, ane, system;
+		} power;
+		vector<int> fan_rpm;
 	};
 
 	//* Collect cpu stats and temperatures
@@ -254,7 +261,24 @@ namespace Cpu {
 	auto get_core_mapping() -> std::unordered_map<int, int>;
 	extern std::unordered_map<int, int> core_mapping;
 
+	//* Core types of hybrid cpus (Intel P/E cores, ARM big.LITTLE)
+	enum class CoreType : std::uint8_t { Unknown, Performance, Efficiency };
+
+	//* Get the type of each core indexed by cpu id, empty if the cpu isn't hybrid or detection isn't supported
+	auto get_core_types() -> vector<CoreType>;
+	extern vector<CoreType> core_types;
+
+	//* True when all cores are classified and both P- and E-cores are present.
+	auto has_core_clusters() -> bool;
+
 	auto get_cpuHz() -> string;
+
+	//* Current average frequency per core type in MHz, 0 when unknown
+	struct core_type_freq {
+		int performance = 0;
+		int efficiency = 0;
+	};
+	extern core_type_freq core_freqs;
 
 	//* Get battery info from /sys
 	auto get_battery() -> tuple<int, float, long, string>;

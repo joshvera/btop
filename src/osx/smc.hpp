@@ -24,7 +24,9 @@ tab-size = 4
 #include <IOKit/ps/IOPSKeys.h>
 #include <IOKit/ps/IOPowerSources.h>
 
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 
 #define VERSION "0.01"
 
@@ -42,6 +44,7 @@ tab-size = 4
 #define DATATYPE_UINT16 "ui16"
 #define DATATYPE_UINT32 "ui32"
 #define DATATYPE_SP78 "sp78"
+#define DATATYPE_FLT "flt "
 
 // key values
 #define SMC_KEY_CPU_TEMP "TC0P" // proximity temp?
@@ -50,6 +53,7 @@ tab-size = 4
 #define SMC_KEY_CPU1_TEMP "TC1C"
 #define SMC_KEY_CPU2_TEMP "TC2C"  // etc
 #define SMC_KEY_FAN0_RPM_CUR "F0Ac"
+#define SMC_KEY_SYSTEM_TOTAL_POWER "PSTR" // total system power draw in watts, Apple Silicon only
 
 typedef struct {
 	char major;
@@ -103,6 +107,9 @@ namespace Cpu {
 		virtual ~SMCConnection();
 
 		long long getTemp(int core);
+		//* Read a 32 bit float ("flt ") key, empty if the key is missing or has another type
+		std::optional<float> readFloat(std::string_view key);
+		float getSystemPower();
 
 	   private:
 		kern_return_t SMCReadKey(UInt32Char_t key, SMCVal_t *val);

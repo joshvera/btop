@@ -61,6 +61,9 @@ const vector<string> Config::freq_modes = { "first", "range", "lowest", "highest
 #endif
 #ifdef GPU_SUPPORT
 const vector<string> Config::show_gpu_values = { "Auto", "On", "Off" };
+	#ifdef __APPLE__
+const vector<string> Config::gpu_utilization_modes = { "active", "normalized" };
+	#endif
 #endif
 const vector<string> Config::base_10_bitrate_values = { "Auto", "True", "False" };
 const vector<string> Config::disable_preset_options = { "Off", "Default", "Custom", "All" };
@@ -178,6 +181,17 @@ namespace Config {
 
 		{"show_coretemp", 		"#* Show temperatures for cpu cores also if check_temp is True and sensors has been found."},
 
+		{"show_core_type", 		"#* Label cores as P (performance) or E (efficiency) instead of C on hybrid cpus."},
+		{"cpu_cluster_cores", 	"#* Cluster P and E cores into separate sections on hybrid cpus.\n"
+								"#* When enabled, P/E cores are shown in grouped blocks with their\n"
+								"#* respective cluster frequency bars.\n"
+								"#* Requires show_core_type to be enabled.\n"
+								"#* Values: true, false"},
+
+		{"show_power",			"#* Show a line with the power use of the CPU, GPU, Neural Engine and whole system in the cpu box. Apple Silicon only."},
+
+		{"show_fans",			"#* Show fan speeds in RPM next to the load average in the cpu box. macOS only."},
+
 		{"cpu_core_map",		"#* Set a custom mapping between core and coretemp, can be needed on certain cpus to get correct temperature for correct core.\n"
 								"#* Use lm-sensors or similar to see which cores are reporting temperatures on your machine.\n"
 								"#* Format \"x:y\" x=core with wrong temp, y=core with correct temp, use space as separator between multiple entries.\n"
@@ -263,6 +277,11 @@ namespace Config {
 		{"rsmi_measure_pcie_speeds",
 								"#* Measure PCIe throughput on AMD cards, may impact performance on certain cards."},
 		{"gpu_mirror_graph",	"#* Horizontally mirror the GPU graph."},
+	#ifdef __APPLE__
+		{"gpu_utilization_mode",
+							"#* Apple Silicon GPU utilization mode. \"active\" reports non-idle residency; \"normalized\" also weights residency by GPU frequency.\n"
+							"#* Normalized percentages are not directly comparable to utilization reported by other tools."},
+	#endif
 		{"shown_gpus",			"#* Set which GPU vendors to show. Available values are \"nvidia amd intel apple\""},
 		{"custom_gpu_name0",	"#* Custom gpu0 model name, empty string to disable."},
 		{"custom_gpu_name1",	"#* Custom gpu1 model name, empty string to disable."},
@@ -313,6 +332,9 @@ namespace Config {
 		{"custom_gpu_name4", ""},
 		{"custom_gpu_name5", ""},
 		{"show_gpu_info", "Auto"},
+	#ifdef __APPLE__
+		{"gpu_utilization_mode", "active"},
+	#endif
 		{"shown_gpus", "nvidia amd intel apple"}
 	#endif
 	};
@@ -339,6 +361,10 @@ namespace Config {
 		{"show_cpu_watts", true},
 		{"check_temp", true},
 		{"show_coretemp", true},
+		{"show_core_type", true},
+		{"cpu_cluster_cores", true},
+		{"show_power", true},
+		{"show_fans", true},
 		{"show_cpu_freq", true},
 		{"background_update", true},
 		{"mem_graphs", true},
@@ -625,6 +651,10 @@ namespace Config {
 	#ifdef GPU_SUPPORT
 		else if (name == "show_gpu_info" and not v_contains(show_gpu_values, value))
 			validError = "Invalid value for show_gpu_info: " + value;
+		#ifdef __APPLE__
+		else if (name == "gpu_utilization_mode" and not v_contains(gpu_utilization_modes, value))
+			validError = "Invalid value for gpu_utilization_mode: " + value;
+		#endif
 	#endif
 
 		else if (name == "presets" and not presetsValid(value))

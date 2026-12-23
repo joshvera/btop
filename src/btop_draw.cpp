@@ -549,6 +549,8 @@ namespace Cpu {
 	int b_columns, b_column_size;
 	int b_x, b_y, b_width, b_height;
 	float max_observed_pwr = 1.0f;
+	bool grouped = false; //? P and E cores are drawn in separate groups, set by Draw::calcSizes()
+	bool power_row = false; //? There is a line for power by component, set by Draw::calcSizes()
 
 	int graph_up_height, graph_low_height;
 	int graph_up_width, graph_low_width;
@@ -575,7 +577,10 @@ namespace Cpu {
 		if (Runner::stopping) return "";
 		if (force_redraw) redraw = true;
 		bool show_temps = (Config::getB("check_temp") and got_sensors);
-		bool show_watts = (Config::getB("show_cpu_watts") and supports_watts);
+		bool show_watts = (Config::getB("show_cpu_watts") and supports_watts and not power_row);
+		//? The width of the cpu meter depends on it
+		static bool watts_drawn = false;
+		if (std::exchange(watts_drawn, show_watts) != show_watts) redraw = true;
 		auto single_graph = Config::getB("cpu_single_graph");
 		bool hide_cores = show_temps and (cpu_temp_only or not Config::getB("show_coretemp"));
 		const int extra_width = (hide_cores ? max(6, 6 * b_column_size) : (b_columns == 1 && !show_temps) ? 8 : 0);
@@ -871,8 +876,9 @@ namespace Cpu {
 				out += Mv::to(b_y, b_x + b_width - (freq_range ? 20 : 10)) + Fx::ub + Theme::c("div_line")
 					+ Symbols::h_line * ((freq_range ? 17 : 7) - cpuHz.size())
 					+ Symbols::title_left + Fx::b + Theme::c("title") + cpuHz + Fx::ub + Theme::c("div_line") + Symbols::title_right;
-
-			out += Mv::to(b_y + 1, b_x + 1) + Theme::c("main_fg") + Fx::b + "CPU " + cpu_meter(safeVal(cpu.cpu_percent, "total"s).back())
+			//? Skip default CPU bar if we have P/E clusters - we'll draw P-CPU and E-CPU bars instead
+			if (not grouped) {
+				out += Mv::to(b_y + 1, b_x + 1) + Theme::c("main_fg") + Fx::b + "CPU " + cpu_meter(safeVal(cpu.cpu_percent, "total"s).back())
 				+ Theme::g("cpu").at(clamp(safeVal(cpu.cpu_percent, "total"s).back(), 0ll, 100ll)) + rjust(to_string(safeVal(cpu.cpu_percent, "total"s).back()), 4) + Theme::c("main_fg") + '%';
 			if (show_temps) {
 				const auto [temp, unit] = celsius_to(safeVal(cpu.temp, 0).back(), temp_scale);
@@ -892,29 +898,50 @@ namespace Cpu {
 				out += Theme::g("cached").at(clamp(clamped_watts / max_observed_pwr * 100.0f, 0.0f, 100.0f)) + cwatts + Theme::c("main_fg") + cwatts_post;
 			}
 
-				out += Theme::c("div_line") + Symbols::v_line;
+					out += Theme::c("div_line") + Symbols::v_line;
+				}
 		} catch (const std::exception& e) {
 			throw std::runtime_error("graphs, clock, meter : " + string{e.what()});
 		}
 
 		int max_row = b_height - 3; // Subtracting one extra row for the load average (and power if enabled)
 		int n_gpus_to_show = 0;
-	#ifdef GPU_SUPPORT
+		#ifdef GPU_SUPPORT
 		n_gpus_to_show = show_gpu ? (gpus.size() - (gpu_always ? 0 : Gpu::shown)) : 0;
-	#endif
-		max_row -= n_gpus_to_show;
-
+		#endif
+		max_row -= n_gpus_to_show + power_row;
+		
 		auto is_cpu_enabled = [&cpu](const std::int32_t num) -> bool {
 			return !cpu.active_cpus.has_value() || std::ranges::find(cpu.active_cpus.value(), num) != cpu.active_cpus.value().end();
 		};
-
+		
+		//? Label cores P/E on hybrid cpus, C otherwise
+		const bool show_core_type = Config::getB("show_core_type");
+		auto core_label = [&](const int num) -> char {
+			if (show_core_type and cmp_less(num, core_types.size())) {
+				switch (core_types.at(num)) {
+					case CoreType::Performance: return 'P';
+					case CoreType::Efficiency: return 'E';
+					case CoreType::Unknown: break;
+				}
+			}
+			return 'C';
+		};
+		
 		//? Core text and graphs
-		int cx = 0, cy = 1, cc = 0, core_width = (b_column_size == 0 ? 2 : 3);
+		int cx = 0, cy = (grouped ? 0 : 1), cc = 0, core_width = (b_column_size == 0 ? 2 : 3);
 		if (Shared::coreCount >= 100) core_width++;
-		for (const auto& n : iota(0, Shared::coreCount)) {
-			auto enabled = is_cpu_enabled(n);
-			out += Mv::to(b_y + cy + 1, b_x + cx + 1) + Theme::c(enabled ? "main_fg" : "inactive_fg") + (Shared::coreCount < 100 ? Fx::b + 'C' + Fx::ub : "")
-				+ ljust(to_string(n), core_width);
+		
+		//? Helper lambda to draw a single core line
+		auto draw_core = [&](int n) {
+			const bool enabled = is_cpu_enabled(n);
+			const char label = core_label(n);
+			const auto& label_color = not enabled ? Theme::c("inactive_fg")
+				: label == 'P' ? Theme::c("core_p_fg")
+				: label == 'E' ? Theme::c("core_e_fg")
+				: Theme::c("main_fg");
+			out += Mv::to(b_y + cy + 1, b_x + cx + 1) + label_color + (Shared::coreCount < 100 ? Fx::b + label + Fx::ub : "")
+				+ Theme::c(enabled ? "main_fg" : "inactive_fg") + label_color + ljust(to_string(n), core_width);
 			if ((b_column_size > 0 or extra_width > 0) and cmp_less(n, core_graphs.size()))
 				out += Theme::c("inactive_fg") + graph_bg * (5 * b_column_size + extra_width) + Mv::l(5 * b_column_size + extra_width)
 					+ core_graphs.at(n)(safeVal(cpu.core_percent, n), data_same or redraw);
@@ -925,8 +952,6 @@ namespace Cpu {
 			if (show_temps and not hide_cores) {
 				const auto core_temps = safeVal(cpu.temp, n + 1);
 				if (!core_temps.empty()) {
-					// FIXME: This should be checked during collection and just not be made available with
-					// something like `std::nullopt`.
 					const auto last_temp = core_temps.back();
 					const auto [temp, unit] = celsius_to(last_temp, temp_scale);
 					const auto temp_color = enabled ? Theme::g("temp").at(clamp(last_temp * 100 / safe_cpu_temp_max, 0ll, 100ll)) : Theme::c("inactive_fg");
@@ -939,21 +964,137 @@ namespace Cpu {
 						);
 					}
 					fmt::format_to(
-						std::back_inserter(out),
-						"{}{}{}{}",
-						temp_color,
-						rjust(std::to_string(temp), 4),
-						Theme::c(enabled ? "main_fg" : "inactive_fg"),
-						unit
+							std::back_inserter(out),
+							"{}{}{}{}",
+							temp_color,
+							rjust(std::to_string(temp), 4),
+							Theme::c(enabled ? "main_fg" : "inactive_fg"),
+							unit
 					);
 				}
 			}
 
 			out += Theme::c("div_line") + Symbols::v_line;
+		};
+		
+		if (grouped) {
+			//? ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+			//? P/E Core Layout (matches PR 1505)
+			//?	┌─────────────────────────┐
+			//?	│ P-CPU ■■■■■■■■■  45%    │  <- P-core average
+			//?	│ P0 ▃▅▇ 45% │ P1 ▂▄▆ 32% │  <- Individual P-cores (row-major)
+			//?	│ E-CPU ■■■■■■■■■  12%    │  <- E-core average
+			//?	│ E0 ▁▃▅ 12% │ E1 ▂▄▆ 18% │  <- Individual E-cores (row-major)
+			//?	└─────────────────────────┘
+			//? ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+			
+			//? Collect core indices by type (handles interleaved P/E like AMD Zen)
+			vector<int> p_indices, e_indices;
+			for (int i = 0; i < (int)core_types.size(); i++) {
+				if (core_types[i] == CoreType::Performance) p_indices.push_back(i);
+				else if (core_types[i] == CoreType::Efficiency) e_indices.push_back(i);
+			}
+			
+			//? Helper lambda to calculate average utilization for a list of core indices
+			auto cluster_avg = [&](const vector<int>& indices) -> long long {
+				long long sum = 0;
+				int count = 0;
+				for (int i : indices) {
+					if (i < (int)cpu.core_percent.size()) {
+						sum += safeVal(cpu.core_percent, i).back();
+						count++;
+					}
+				}
+				return count > 0 ? sum / count : 0;
+			};
+			
+			const int col_width = b_width / b_columns;
+			string cluster_watts;
+			float cluster_watts_value = 0;
+			if (show_watts) {
+				cluster_watts_value = clamp(cpu.usage_watts, 0.0f, 999.0f);
+				cluster_watts = fmt::format(" {:>4.{}f}", cluster_watts_value, cluster_watts_value < 9.995f ? 2 : cluster_watts_value < 99.95f ? 1 : 0);
+				max_observed_pwr = max(max_observed_pwr, cluster_watts_value);
+			}
+			string cluster_temp;
+			long long cluster_temp_value = 0;
+			const bool show_temp_graph = show_temps and (b_column_size > 1 or b_columns > 1) and not temp_graphs.empty();
+			if (show_temps) {
+				cluster_temp_value = safeVal(cpu.temp, 0).back();
+				const auto [temp, unit] = celsius_to(cluster_temp_value, temp_scale);
+				cluster_temp = rjust(to_string(temp), 4) + unit;
+			}
+			auto draw_cluster_header = [&](const string_view label, const long long average, const int freq_mhz, const bool show_stats = false) {
+				const auto average_text = rjust(to_string(average), 4);
+				const auto stats_width = show_stats ? (show_temps ? (show_temp_graph ? 6 : 0) + 6 : 0) + (show_watts ? 6 : 0) : 0;
+				const auto fixed_width = static_cast<int>(label.size() + 1 + average_text.size() + stats_width + Symbols::v_line.size());
+				//? Frequency is padded to keep the meter width stable, and left out when the meter would get too small
+				string freq_text = Config::getB("show_cpu_freq") and freq_mhz > 0 ? ' ' + rjust(format_freq(freq_mhz), 7) : "";
+				if (b_width - fixed_width - static_cast<int>(freq_text.size()) < 5) freq_text.clear();
+				const auto meter_width = max(1, b_width - fixed_width - static_cast<int>(freq_text.size()));
+				out += Mv::to(b_y + cy + 1, b_x + 1) + Theme::c("main_fg") + Fx::b + string(label) + Fx::ub + " "
+					+ Draw::Meter{meter_width, "cpu"}(average)
+					+ Theme::g("cpu").at(clamp(average, 0ll, 100ll)) + average_text + Theme::c("main_fg") + '%' + freq_text;
+				if (show_stats and show_temps) {
+					const auto temp_color = Theme::g("temp").at(clamp(cluster_temp_value * 100 / safe_cpu_temp_max, 0ll, 100ll));
+					if (show_temp_graph) {
+						out += ' ' + Theme::c("inactive_fg") + graph_bg * 5 + Mv::l(5) + temp_color
+							+ temp_graphs.at(0)(safeVal(cpu.temp, 0), data_same or redraw);
+					} else {
+						out += temp_color;
+					}
+					out += cluster_temp + Theme::c("main_fg");
+				}
+				if (show_stats and show_watts) {
+					out += Theme::g("cached").at(clamp(cluster_watts_value / max_observed_pwr * 100.0f, 0.0f, 100.0f))
+						+ cluster_watts + Theme::c("main_fg") + 'W';
+				}
+				cy++;
+			};
+			
+			//? Draw P-CPU header
+			const long long p_avg = cluster_avg(p_indices);
+			draw_cluster_header("P-CPU", p_avg, Cpu::core_freqs.performance, true);
+			
+			//? Draw P-cores (row-major: fill each row across columns, then move down)
+			const int p_rows = (int)ceil((double)p_indices.size() / b_columns);
+			int p_drawn = 0;
+			for (int row = 0; row < p_rows and p_drawn < (int)p_indices.size() and cy < max_row; ++row) {
+				for (int col = 0; col < b_columns and p_drawn < (int)p_indices.size(); ++col) {
+					cx = col * col_width;
+					draw_core(p_indices[p_drawn]);
+					p_drawn++;
+				}
+				cy++;
+			}
+			
+			//? Draw E-CPU header
+			if (cy < max_row) {
+				const long long e_avg = cluster_avg(e_indices);
+				draw_cluster_header("E-CPU", e_avg, Cpu::core_freqs.efficiency);
+			}
+			
+			//? Draw E-cores (row-major)
+			const int e_rows = (int)ceil((double)e_indices.size() / b_columns);
+			int e_drawn = 0;
+			for (int row = 0; row < e_rows and e_drawn < (int)e_indices.size() and cy < max_row; ++row) {
+				for (int col = 0; col < b_columns and e_drawn < (int)e_indices.size(); ++col) {
+					cx = col * col_width;
+					draw_core(e_indices[e_drawn]);
+					e_drawn++;
+				}
+				cy++;
+			}
+			cx = 0;
+		} else {
+			//? Standard layout: all cores in columns
+			for (const auto& n : iota(0, Shared::coreCount)) {
+				draw_core(n);
 
-			if ((++cy > ceil((double)Shared::coreCount / b_columns) or cy == max_row) and n != Shared::coreCount - 1) {
-				if (++cc >= b_columns) break;
-				cy = 1; cx = (b_width / b_columns) * cc;
+				if ((++cy > ceil((double)Shared::coreCount / b_columns) or cy == max_row) and n != Shared::coreCount - 1) {
+					if (++cc >= b_columns) break;
+					cy = 1; cx = (b_width / b_columns) * cc;
+				}
 			}
 		}
 
@@ -969,7 +1110,50 @@ namespace Cpu {
 			}
 
 			int len = load_avg_pre.size() + load_avg.size();
-			out += Mv::to(b_y + cy, b_x + 1) + string(max(b_width - len - 2, 0), ' ') + Theme::c("main_fg") + Fx::b + load_avg_pre + Fx::ub + load_avg;
+			const int left_width = max(b_width - len - 2, 0);
+
+			//? Fan speeds, to the left of the load average if there is room for all of them
+			string fans;
+			if (Config::getB("show_fans") and not cpu.fan_rpm.empty()) {
+				fans = "Fan";
+				for (const auto& rpm : cpu.fan_rpm) fans += ' ' + to_string(rpm);
+				if (cmp_greater(fans.size() + 2, left_width)) fans.clear();
+			}
+			out += Mv::to(b_y + cy, b_x + 1) + Theme::c("main_fg");
+			if (not fans.empty()) out += Fx::b + fans.substr(0, 3) + Fx::ub + fans.substr(3);
+			out += string(left_width - fans.size(), ' ') + Fx::b + load_avg_pre + Fx::ub + load_avg;
+		}
+
+		//? Power by component, on the line above the load average
+		if (power_row) {
+			auto gpu_watts = cpu.power.gpu;
+			bool gpu_has_line = false;
+		#ifdef GPU_SUPPORT
+			gpu_has_line = show_gpu or Gpu::shown > 0;
+			//? Same value as on the GPU line below
+			if (gpus.size() == 1 and gpus[0].supported_functions.pwr_usage) gpu_watts = gpus[0].pwr_usage / 1000.0;
+		#endif
+			struct Part { string_view label; std::optional<double> watts; };
+			vector<Part> parts = {{"CPU", cpu.power.cpu}, {"GPU", gpu_watts}, {"ANE", cpu.power.ane}, {"SYS", cpu.power.system}};
+			std::erase_if(parts, [](const Part& part) { return not part.watts.has_value(); });
+
+			//? Leave out what doesn't fit, the GPU first if its power is also shown elsewhere
+			constexpr int label_width = 3, part_width = 11;
+			const auto drop_order = gpu_has_line ? array{"GPU", "ANE", "CPU"} : array{"ANE", "GPU", "CPU"};
+			for (const string_view label : drop_order) {
+				if (label_width + part_width * static_cast<int>(parts.size()) <= b_width - 2) break;
+				std::erase_if(parts, [&](const Part& part) { return part.label == label; });
+			}
+
+			static double max_watts = 1;
+			out += Mv::to(b_y + b_height - 3 - n_gpus_to_show, b_x + 1) + Theme::c("main_fg") + Fx::b + "PWR" + Fx::ub;
+			for (const auto& part : parts) {
+				const double watts = clamp(*part.watts, 0.0, 999.0);
+				max_watts = max(max_watts, watts);
+				fmt::format_to(std::back_inserter(out), "  {}{} {}{:>4.{}f}{}W", Theme::c("main_fg"), part.label,
+					Theme::g("cached").at(static_cast<int>(watts / max_watts * 100)), watts, watts < 9.995 ? 2 : watts < 99.95 ? 1 : 0, Theme::c("main_fg"));
+			}
+			out += string(max(0, b_width - 2 - label_width - part_width * static_cast<int>(parts.size())), ' ');
 		}
 
 	#ifdef GPU_SUPPORT
@@ -2325,13 +2509,18 @@ namespace Draw {
 		#else
 			height = max(8, (int)ceil((double)Term::height * (trim(boxes) == "cpu" ? 100 : height_p) / 100));
 		#endif
+			//? The power line makes the box one line higher, unless it already fills the terminal.
+			//? From 33 lines on that leaves the mem box its minimum height.
+			power_row = Config::getB("show_power") and supports_power and Term::height >= 33;
+			if (power_row and (Mem::shown or Net::shown or Proc::shown)) height++;
+
 			x = 1;
 			y = cpu_bottom ? Term::height - height + 1 : 1;
 
 		#ifdef GPU_SUPPORT
-			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - 5)));
+			b_columns = max(2, (int)ceil((double)(Shared::coreCount + 1) / (height - gpus_extra_height - power_row - 5)));
 		#else
-			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - 5)));
+			b_columns = max(1, (int)ceil((double)(Shared::coreCount + 1) / (height - power_row - 5)));
 		#endif
 			if (b_columns * (21 + 12 * show_temp) < width - (width / 3)) {
 				b_column_size = 2;
@@ -2351,11 +2540,34 @@ namespace Draw {
 
 			if (b_column_size == 0) b_width = (8 + 6 * show_temp) * b_columns + 1;
 		#ifdef GPU_SUPPORT
-			//gpus_extra_height = max(0, gpus_extra_height - 1);
-			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + gpus_extra_height);
+			const int extra_rows = gpus_extra_height + power_row;
 		#else
-			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4);
+			const int extra_rows = power_row;
 		#endif
+			b_height = min(height - 2, (int)ceil((double)Shared::coreCount / b_columns) + 4 + extra_rows);
+
+			//? Group P and E cores if all of them fit, trying the widest columns first
+			grouped = false;
+			if (Config::getB("show_core_type") and Config::getB("cpu_cluster_cores") and has_core_clusters()) {
+				const int p_count = rng::count(core_types, CoreType::Performance);
+				const int e_count = rng::count(core_types, CoreType::Efficiency);
+				const int base_rows = 5 + extra_rows; //? borders, load average, and the P-CPU and E-CPU headers
+				for (int size = b_column_size; size >= 0 and not grouped; size--) {
+					const int column_width = size == 2 ? 21 + 12 * show_temp : size == 1 ? 15 + 6 * show_temp : 8 + 6 * show_temp;
+					for (int columns = b_columns; columns <= Shared::coreCount; columns++) {
+						const int columns_width = size == 0 ? column_width * columns + 1 : column_width * columns - (columns - 1);
+						if (columns_width > width - width / 3) break;
+						const int core_rows = (p_count + columns - 1) / columns + (e_count + columns - 1) / columns;
+						if (base_rows + core_rows > height - 2) continue;
+						grouped = true;
+						b_columns = columns;
+						b_column_size = size;
+						b_width = max(size == 2 ? 29 : 0, columns_width);
+						b_height = base_rows + core_rows;
+						break;
+					}
+				}
+			}
 
 			b_x = x + width - b_width - 1;
 			b_y = y + ceil((double)(height - 2) / 2) - ceil((double)b_height / 2) + 1;
