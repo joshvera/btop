@@ -973,7 +973,7 @@ namespace Menu {
 		const auto& right_down = (tty_mode or not rounded ? Symbols::right_down : Symbols::round_right_down);
 		const auto& left_down = (tty_mode or not rounded ? Symbols::left_down : Symbols::round_left_down);
 		height = content.size() + 7;
-		x = Term::width / 2 - width / 2;
+		x = max(1, Term::width / 2 - width / 2);
 		y = Term::height/2 - height/2;
 		if (boxtype == 2) selected = 1;
 
@@ -1178,7 +1178,7 @@ namespace Menu {
 				"Terminal size too small to" + Fx::reset,
 				"display menu or box!" + Fx::reset };
 
-			messageBox = Menu::msgBox{45, 0, cont_vec, "error"};
+			messageBox = Menu::msgBox{min(45, Term::width.load()), 0, cont_vec, "error"};
 			Global::overlay = messageBox();
 		}
 
@@ -1210,7 +1210,7 @@ namespace Menu {
 				Fx::b + Theme::c("main_fg") + "To PID: " + Fx::ub + Theme::c("hi_fg") + to_string(s_pid.value()) + Theme::c("main_fg") + " ("
 				+ uresize(p_name, 16) + ')' + Fx::reset,
 			};
-			messageBox = Menu::msgBox{50, 1, cont_vec, (signalToSend > 1 and signalToSend <= 32 and signalToSend != 17 ? P_Signals.at(signalToSend) : "signal")};
+			messageBox = Menu::msgBox{min(50, Term::width.load()), 1, cont_vec, (signalToSend > 1 and signalToSend <= 32 and signalToSend != 17 ? P_Signals.at(signalToSend) : "signal")};
 			Global::overlay = messageBox();
 		}
 		auto ret = messageBox.input(key);
@@ -1249,7 +1249,7 @@ namespace Menu {
 				cont_vec.push_back("Unsupported signal!" + Fx::reset);
 			}
 			else if (signalKillRet == EPERM) {
-				cont_vec.push_back("Insufficient permissions to send signal!" + Fx::reset);
+				cont_vec.push_back("Not permitted to send signal!" + Fx::reset);
 			}
 			else if (signalKillRet == ESRCH) {
 				cont_vec.push_back("Process not found!" + Fx::reset);
@@ -1258,7 +1258,7 @@ namespace Menu {
 				cont_vec.push_back("Unknown error! (errno: " + to_string(signalKillRet) + ')' + Fx::reset);
 			}
 
-			messageBox = Menu::msgBox{50, 0, cont_vec, "error"};
+			messageBox = Menu::msgBox{min(50, Term::width.load()), 0, cont_vec, "error"};
 			Global::overlay = messageBox();
 		}
 
@@ -1997,7 +1997,8 @@ static int optionsMenu(const string& key) {
 			redraw = true;
 			if (((menuMask.test(Main) or menuMask.test(Options) or menuMask.test(Help) or menuMask.test(SignalChoose))
 			and (Term::width < 80 or Term::height < 24))
-			or (Term::width < 50 or Term::height < 20)) {
+			or Term::width < (menuMask.test(SignalSend) or menuMask.test(SignalReturn) ? Term::narrow_min_width : 50)
+			or Term::height < 20) {
 				menuMask.reset();
 				menuMask.set(SizeError);
 			}

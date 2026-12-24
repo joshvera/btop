@@ -116,7 +116,8 @@ namespace Term {
 		return false;
 	}
 
-	auto get_min_size(const string& boxes) -> array<int, 2> {
+	//* Minimum size of the normal layout
+	static auto get_normal_min_size(const string& boxes) -> array<int, 2> {
         bool cpu = boxes.find("cpu") != string::npos;
         bool mem = boxes.find("mem") != string::npos;
         bool net = boxes.find("net") != string::npos;
@@ -145,6 +146,17 @@ namespace Term {
 	#endif
 
 		return { width, height };
+	}
+
+	auto is_narrow(const string& boxes) -> bool {
+		//? The gpu boxes have no narrow layout
+		return width >= narrow_min_width and width < get_normal_min_size(boxes).at(0) and not boxes.contains("gpu");
+	}
+
+	auto get_min_size(const string& boxes) -> array<int, 2> {
+		auto min_size = get_normal_min_size(boxes);
+		if (not boxes.contains("gpu")) min_size.at(0) = std::min(min_size.at(0), narrow_min_width);
+		return min_size;
 	}
 
 	bool init() {

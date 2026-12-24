@@ -157,6 +157,10 @@ void term_resize(bool force) {
 
 	while (not force or (Term::width < minWidth or Term::height < minHeight)) {
 		sleep_ms(100);
+		//? The minimum depends on the boxes, which can change below
+		min_size = Term::get_min_size(boxes);
+		minWidth = min_size.at(0);
+		minHeight = min_size.at(1);
 		if (Term::width < minWidth or Term::height < minHeight) {
 			int width = Term::width, height = Term::height;
 			cout << fmt::format("{clear}{fg_white}"

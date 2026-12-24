@@ -209,6 +209,7 @@ namespace Cpu {
 	extern string box;
 	extern int x, y, width, height, min_width, min_height;
 	extern bool shown, redraw, got_sensors, cpu_temp_only, has_battery, supports_watts;
+	extern bool show_cores; //? Set by Draw::calcSizes()
 	extern bool supports_power; //? cpu_info.power has readings
 	extern string cpuName, cpuHz;
 	extern vector<string> available_fields;

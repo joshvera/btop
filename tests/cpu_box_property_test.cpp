@@ -707,7 +707,7 @@ TEST_F(CpuPowerTest, FitsInEverySize) {
 			Config::bools["show_power"] = Config::bools["show_fans"] = true;
 			Config::bools["cpu_cluster_cores"] = clusters;
 			const auto cpu = PowerInfo();
-			for (int width = 60; width <= 200; width += 4) {
+			for (int width = 80; width <= 200; width += 4) {
 				for (const int height : {24, 30, 33, 34, 40, 60}) {
 					const auto lines = DrawScreen(width, height, cpu);
 					const auto text = fmt::format("{}x{} temps {} clusters {}\n", width, height, temps, clusters) + Join(lines);
@@ -777,6 +777,164 @@ TEST_F(CpuPowerTest, LateCpuWattsKeepTheBorders) {
 		EXPECT_EQ(line.find("13.4W") != string::npos, watts) << line;
 		EXPECT_TRUE(line.ends_with("││")) << line;
 	}
+}
+
+//? Terminals that are too narrow for the normal layout, such as a phone in portrait, stack the boxes in one column
+class NarrowLayoutTest : public CpuPowerTest {
+protected:
+	void SetUp() override {
+		CpuPowerTest::SetUp();
+		Cpu::got_sensors = Config::bools["check_temp"] = true;
+		old_boxes = std::exchange(Config::strings["shown_boxes"], "cpu mem net proc");
+	}
+
+	void TearDown() override {
+		Config::strings["shown_boxes"] = old_boxes;
+		Term::width = 120;
+		Term::height = 40;
+		Draw::calcSizes();
+		CpuPowerTest::TearDown();
+	}
+
+	static void Resize(int width, int height) {
+		Term::width = width;
+		Term::height = height;
+		Draw::calcSizes();
+	}
+
+	static vector<Proc::proc_info> Processes(size_t count) {
+		vector<Proc::proc_info> procs(count);
+		for (size_t i = 0; i < count; i++) {
+			procs[i].pid = 90000 + i;
+			procs[i].name = "a-process-with-a-long-name";
+			procs[i].cmd = procs[i].short_cmd = procs[i].name;
+			procs[i].user = "somebody";
+			procs[i].mem = 600 << 20;
+			procs[i].cpu_p = 12.5;
+		}
+		Proc::numpids = count;
+		return procs;
+	}
+
+	string old_boxes;
+};
+
+TEST_F(NarrowLayoutTest, BoxesFillTheTerminalWithoutOverlap) {
+	for (const bool cpu_bottom : {false, true}) {
+		Config::bools["cpu_bottom"] = cpu_bottom;
+		for (const string boxes : {"cpu mem net proc", "cpu proc", "cpu mem net", "mem proc", "net proc", "cpu"}) {
+			Config::strings["shown_boxes"] = boxes;
+			for (int width = 36; width < 60; width++) {
+				for (int height = 24; height <= 70; height++) {
+					Resize(width, height);
+					if (not Draw::narrow) continue;
+					const auto where = fmt::format("{} at {}x{}", boxes, width, height);
+					vector<int> used(height + 1, 0);
+					const auto add = [&](const bool shown, const int x, const int y, const int box_width, const int box_height) {
+						if (not shown) return;
+						EXPECT_EQ(x, 1) << where;
+						EXPECT_EQ(box_width, width) << where;
+						for (int row = y; row < y + box_height; row++) {
+							ASSERT_TRUE(row >= 1 and row <= height) << where;
+							used[row]++;
+						}
+					};
+					add(Cpu::shown, Cpu::x, Cpu::y, Cpu::width, Cpu::height);
+					add(Mem::shown, Mem::x, Mem::y, Mem::width, Mem::height);
+					add(Net::shown, Net::x, Net::y, Net::width, Net::height);
+					add(Proc::shown, Proc::x, Proc::y, Proc::width, Proc::height);
+					EXPECT_EQ(std::count(used.begin() + 1, used.end(), 1), height) << where;
+					if (Proc::shown and height >= 26) EXPECT_GE(Proc::height, 14) << where;
+				}
+			}
+		}
+	}
+	Config::bools["cpu_bottom"] = false;
+}
+
+TEST_F(NarrowLayoutTest, PhoneShowsCoresPowerFansMemoryAndProcesses) {
+	const auto cpu = PowerInfo();
+	const auto lines = DrawScreen(39, 36, cpu);
+	const auto text = Join(lines);
+	for (int core = 0; core < 16; core++)
+		EXPECT_NE(text.find((core < 4 ? 'E' : 'P') + std::to_string(core) + ' '), string::npos) << core << '\n' << text;
+	for (const string part : {"P-CPU", "E-CPU", "3.2 GHz", "2.1 GHz", "50°C", "PWR  CPU 13.4W", "SYS  135W", "Fan 4943 5335", "Load 1.5 1.2 1.0"})
+		EXPECT_NE(text.find(part), string::npos) << part << '\n' << text;
+	EXPECT_TRUE(Mem::shown);
+	EXPECT_FALSE(Net::shown);
+	EXPECT_TRUE(Proc::shown);
+
+	//? The same terminal switches back when it gets wider
+	Resize(120, 40);
+	EXPECT_FALSE(Draw::narrow);
+	EXPECT_TRUE(Net::shown);
+}
+
+TEST_F(NarrowLayoutTest, CpuBoxIsIntactInEverySize) {
+	for (const bool clusters : {false, true}) {
+		for (const auto& [p_cores, e_cores] : {std::pair{4, 4}, {12, 4}, {16, 8}, {64, 48}}) {
+			SetHybridCores(p_cores, e_cores);
+			Config::bools["show_power"] = Config::bools["show_fans"] = true;
+			Config::bools["cpu_cluster_cores"] = clusters;
+			const auto cpu = PowerInfo();
+			for (int width = 36; width < 80; width++) {
+				for (const int height : {24, 30, 36, 50, 70}) {
+					const auto lines = DrawScreen(width, height, cpu);
+					const auto text = fmt::format("{}x{} clusters {}\n", width, height, clusters) + Join(lines);
+					ASSERT_TRUE(Draw::narrow) << text;
+					const auto res = validator.Validate(lines);
+					ASSERT_TRUE(res) << res.error << " in " << text;
+					ASSERT_NE(text.find("Load"), string::npos) << text;
+					if (not Cpu::show_cores or Shared::coreCount >= 100) continue;
+					for (int core = 0; core < Shared::coreCount; core++) {
+						//? Two digits can touch the graph or percentage
+						const auto label = (core < e_cores ? 'E' : 'P') + std::to_string(core) + (core < 10 ? " " : "");
+						ASSERT_NE(text.find(label), string::npos) << label << " is missing in " << text;
+					}
+				}
+			}
+		}
+	}
+}
+
+//? The graphs of the wide layout are kept when the terminal gets narrow
+TEST_F(NarrowLayoutTest, GraphsFromTheWideLayoutDoNotCoverTheMemory) {
+	Config::bools["proc_cpu_graphs"] = true;
+	const auto procs = Processes(5);
+	Resize(120, 40);
+	//? Long enough to fill the graphs
+	for (int i = 0; i < 12; i++) Proc::draw(procs, true, false);
+	ASSERT_FALSE(Proc::p_graphs.empty());
+	Global::resized = true;
+	Resize(39, 36);
+	Global::resized = false;
+	TerminalBuffer screen(36, 39);
+	screen.render(Proc::draw(procs, true, false));
+	EXPECT_EQ(Count(Join(screen.extractLines()), "600M"), 5u) << screen.dump();
+	Proc::p_graphs.clear();
+	Proc::p_counters.clear();
+}
+
+TEST_F(NarrowLayoutTest, ProcessRowsStayInsideTheBox) {
+	const auto procs = Processes(100);
+	for (const bool tree : {false, true}) {
+		Config::bools["proc_tree"] = tree;
+		for (int width = 36; width < 80; width++) {
+			Resize(width, 36);
+			TerminalBuffer screen(36, width + 20);
+			Proc::redraw = true;
+			screen.render(Proc::draw(procs, true, false));
+			const auto all = screen.extractLines();
+			const vector<string> lines(all.begin() + Proc::y - 1, all.end());
+			const auto res = validator.Validate(lines);
+			ASSERT_TRUE(res) << res.error << " at " << width << '\n' << Join(lines);
+			EXPECT_NE(Join(lines).find("600M"), string::npos) << width << '\n' << Join(lines);
+			EXPECT_NE(Join(lines).find("12.5"), string::npos) << width << '\n' << Join(lines);
+			if (tree) continue;
+			EXPECT_NE(Join(lines).find("90000 a-pro"), string::npos) << width << '\n' << Join(lines);
+		}
+	}
+	Config::bools["proc_tree"] = false;
 }
 
 INSTANTIATE_TEST_SUITE_P(

@@ -152,6 +152,12 @@ namespace Term {
 	//* Returns an array with the lowest possible width, height with current box config
 	auto get_min_size(const string& boxes) -> array<int, 2>;
 
+	//* The smallest width of the narrow layout
+	constexpr int narrow_min_width = 36;
+
+	//* Returns true if the terminal is too narrow for the normal layout of <boxes>, but not for the narrow one
+	auto is_narrow(const string& boxes) -> bool;
+
 	//* Check for a valid tty, save terminal options and set new options
 	bool init();
 

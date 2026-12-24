@@ -226,6 +226,7 @@ C++ version and continuation of [bashtop](https://github.com/aristocratos/bashto
 * Auto scaling graph for network usage.
 * Shows IO activity and speeds for disks.
 * Battery meter
+* Switches to a single column layout in narrow terminals, such as on a phone (36 columns or more).
 * Selectable symbols for the graphs.
 * Custom presets
 * And more...

@@ -130,6 +130,9 @@ namespace Draw {
 		string& operator()();
 	};
 
+	//* The boxes are stacked in one column for a narrow terminal, set by calcSizes()
+	extern bool narrow;
+
 	//* Calculate sizes of boxes, draw outlines and save to enabled boxes namespaces
 	void calcSizes();
 }
