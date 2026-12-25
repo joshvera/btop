@@ -1896,9 +1896,7 @@ namespace Proc {
 
 	fs::file_time_type passwd_time;
 
-	uint64_t cputimes;
 	int collapse = -1, expand = -1, toggle_children = -1, collapse_all = -1;
-	uint64_t old_cputimes = 0;
 	atomic<int> numpids = 0;
 	int filter_found = 0;
 
@@ -1927,12 +1925,14 @@ namespace Proc {
 		//? Only read for processes that weren't known already
 		struct Identity { string name, cmd; };
 		std::optional<Identity> identity;
+		//? When the values above were read: CPU ticks of the whole system, and the time
+		uint64_t cputimes, time;
 	};
 
 	struct ProcSnapshot {
-		uint64_t cputimes{};
-		uint64_t time{};
 		vector<ProcSample> samples;
+		//? Set if the snapshot failed
+		const char* error = nullptr;
 	};
 
 	//* Last measured values of a process, before tree view adds the usage of its children
@@ -1942,6 +1942,7 @@ namespace Proc {
 		double cpu_p{}, cpu_c{};
 		//? Missing for processes we don't own - same as in Linux
 		std::optional<std::pair<uint64_t, uint64_t>> disk_io;
+		uint64_t cputimes{};
 	};
 	static std::unordered_map<size_t, ProcMeasurement> measured;
 
@@ -1983,36 +1984,50 @@ namespace Proc {
 		return identity;
 	}
 
+	//* CPU ticks of all cores since boot, idle ones included
+	static std::optional<uint64_t> total_cputimes() {
+		natural_t cpu_count;
+		MachProcessorInfo info{};
+		if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &cpu_count, &info.info_array, &info.info_count) != KERN_SUCCESS)
+			return std::nullopt;
+		const auto *cpu_load_info = (processor_cpu_load_info_data_t *)info.info_array;
+		uint64_t total = 0;
+		for (natural_t i = 0; i < cpu_count; i++) {
+			total	+= (cpu_load_info[i].cpu_ticks[CPU_STATE_USER]
+					+ cpu_load_info[i].cpu_ticks[CPU_STATE_NICE]
+					+ cpu_load_info[i].cpu_ticks[CPU_STATE_SYSTEM]
+					+ cpu_load_info[i].cpu_ticks[CPU_STATE_IDLE]);
+		}
+		return total;
+	}
+
 	//* Query the system for all processes. Any of these calls can block for as long as a process is in the middle of exec.
-	//* Runs outside the runner thread, so it must not touch the state in this namespace.
-	static std::optional<ProcSnapshot> take_snapshot(const std::unordered_set<size_t>& known, const bool identify_new) {
+	//* Runs outside the runner thread, so it must not touch the state in this namespace, and must not log:
+	//* the logger changes the privileges of the whole process.
+	static ProcSnapshot take_snapshot(const std::unordered_set<size_t>& known, const bool identify_new) {
 		ProcSnapshot snapshot;
 
 		int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
 		size_t size = 0;
 		if (sysctl(mib, 4, nullptr, &size, nullptr, 0) < 0 || size == 0) {
-			Logger::error("Unable to get size of kproc_infos");
-			return std::nullopt;
+			return { .samples = {}, .error = "Unable to get size of kproc_infos" };
 		}
 		std::unique_ptr<kinfo_proc[]> processes(new kinfo_proc[size / sizeof(kinfo_proc)]);
-		if (sysctl(mib, 4, processes.get(), &size, nullptr, 0) != 0) return std::nullopt;
-		snapshot.time = time_micros();
+		if (sysctl(mib, 4, processes.get(), &size, nullptr, 0) != 0) return { .samples = {}, .error = "Unable to get kproc_infos" };
 
-		{  //* Get CPU totals, after the list so that time spent waiting for it is counted
-			natural_t cpu_count;
-			MachProcessorInfo info{};
-			if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &cpu_count, &info.info_array, &info.info_count) != KERN_SUCCESS) {
-				Logger::error("Failed getting CPU load info");
-				return std::nullopt;
-			}
-			const auto *cpu_load_info = (processor_cpu_load_info_data_t *)info.info_array;
-			for (natural_t i = 0; i < cpu_count; i++) {
-				snapshot.cputimes	+= (cpu_load_info[i].cpu_ticks[CPU_STATE_USER]
-									+ cpu_load_info[i].cpu_ticks[CPU_STATE_NICE]
-									+ cpu_load_info[i].cpu_ticks[CPU_STATE_SYSTEM]
-									+ cpu_load_info[i].cpu_ticks[CPU_STATE_IDLE]);
-			}
-		}
+		//? Reading the CPU totals for every process would be slow, so only do it again if the last process held us up
+		constexpr uint64_t max_age = 10'000;
+		uint64_t cputimes = 0, time = 0, read_at = 0;
+		const auto read_totals = [&] {
+			const auto total = total_cputimes();
+			if (not total) return false;
+			cputimes = *total;
+			time = time_micros();
+			read_at = uptime_micros();
+			return true;
+		};
+		constexpr auto totals_error = "Failed getting CPU load info";
+		if (not read_totals()) return { .samples = {}, .error = totals_error };
 
 		const size_t count = size / sizeof(struct kinfo_proc);
 		snapshot.samples.reserve(count);
@@ -2026,7 +2041,8 @@ namespace Proc {
 				.uid = kproc.kp_eproc.e_ucred.cr_uid,
 				.nice = kproc.kp_proc.p_nice,
 				.state = kproc.kp_proc.p_stat,
-				.task = {}, .rusage = {}, .identity = {}
+				.task = {}, .rusage = {}, .identity = {},
+				.cputimes = cputimes, .time = time
 			});
 			if (not known.contains(sample.pid)) {
 				if (not identify_new) continue;
@@ -2037,6 +2053,10 @@ namespace Proc {
 			if (sizeof(pti) == proc_pidinfo(sample.pid, PROC_PIDTASKINFO, 0, &pti, sizeof(pti))) sample.task = pti;
 			rusage_info_v2 rusage;
 			if (proc_pid_rusage(sample.pid, RUSAGE_INFO_V2, (rusage_info_t *)&rusage) == 0) sample.rusage = rusage;
+
+			if (uptime_micros() - read_at > max_age and not read_totals()) return { .samples = {}, .error = totals_error };
+			sample.cputimes = cputimes;
+			sample.time = time;
 		}
 		return snapshot;
 	}
@@ -2044,13 +2064,21 @@ namespace Proc {
 	//* Get the next snapshot, or nothing if the system hasn't answered yet. At most one request is made at a time.
 	static std::optional<ProcSnapshot> next_snapshot(const bool identify_new) {
 		constexpr auto patience = std::chrono::milliseconds(500);
-		constexpr uint64_t warn_after = 10;
-		static std::future<std::optional<ProcSnapshot>> pending;
-		static uint64_t requested = 0;
+		constexpr auto warn_after = 10;
+		//? The destructor of this future would wait for a held request. That is never reached, clean_quit() ends with _Exit().
+		static std::future<ProcSnapshot> pending;
+		static std::chrono::steady_clock::time_point requested;
 		static bool warned = false;
 
+		const auto receive = []() -> std::optional<ProcSnapshot> {
+			auto snapshot = pending.get();
+			if (snapshot.error == nullptr) return snapshot;
+			Logger::error("{}", snapshot.error);
+			return std::nullopt;
+		};
+
 		if (pending.valid()) {
-			const auto waited = time_s() - requested;
+			const auto waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - requested).count();
 			if (pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) {
 				if (not warned and waited >= warn_after) {
 					warned = true;
@@ -2060,17 +2088,17 @@ namespace Proc {
 			}
 			if (warned) Logger::info("The system returned the process list after about {}s.", waited);
 			warned = false;
-			auto late = pending.get();
+			auto late = receive();
 			//? With the SUID bit set, privileges were dropped while this request was running, so it may be incomplete
 			if (Global::real_uid == Global::set_uid) return late;
 		}
 
 		std::unordered_set<size_t> known;
 		for (const auto& p : current_procs) known.insert(p.pid);
-		requested = time_s();
+		requested = std::chrono::steady_clock::now();
 		pending = std::async(std::launch::async, [known = std::move(known), identify_new] { return take_snapshot(known, identify_new); });
 		if (pending.wait_for(patience) == std::future_status::timeout) return std::nullopt;
-		return pending.get();
+		return receive();
 	}
 
 	//* Get detailed info for selected process
@@ -2158,8 +2186,6 @@ namespace Proc {
 
 			should_filter = true;
 			if (const auto snapshot = next_snapshot(not pause_proc_list)) {
-				cputimes = snapshot->cputimes;
-				const auto timeNow = snapshot->time;
 				uint64_t cpu_t = 0;
 				found.clear();
 				for (const auto& sample : snapshot->samples) {
@@ -2215,11 +2241,14 @@ namespace Proc {
 						cpu_t = new_proc.cpu_t;
 					}
 
-					//? Process cpu usage since last update
-					new_proc.cpu_p = clamp(round(((cpu_t - new_proc.cpu_t) * Shared::machTck) / ((cputimes - old_cputimes) * Shared::clkTck)) * cmult / 1000.0, 0.0, 100.0 * Shared::coreCount);
+					//? Process cpu usage since this process was last measured
+					const auto last = measured.find(pid);
+					const uint64_t last_cputimes = last != measured.end() ? last->second.cputimes : 0;
+					const uint64_t elapsed = sample.cputimes > last_cputimes ? sample.cputimes - last_cputimes : 1;
+					new_proc.cpu_p = clamp(round(((cpu_t - new_proc.cpu_t) * Shared::machTck) / (elapsed * Shared::clkTck)) * cmult / 1000.0, 0.0, 100.0 * Shared::coreCount);
 
 					//? Process cumulative cpu usage since process start
-					new_proc.cpu_c = (double)(cpu_t * Shared::machTck) / (timeNow - new_proc.cpu_s);
+					new_proc.cpu_c = (double)(cpu_t * Shared::machTck) / (sample.time - new_proc.cpu_s);
 
 					//? Update cached value with latest cpu times
 					new_proc.cpu_t = cpu_t;
@@ -2259,10 +2288,12 @@ namespace Proc {
 				//? Remember the measured values, tree view changes them in current_procs
 				measured.clear();
 				for (const auto& p : current_procs)
-					measured[p.pid] = { .threads = p.threads, .mem = p.mem, .cpu_p = p.cpu_p, .cpu_c = p.cpu_c, .disk_io = {} };
+					measured[p.pid] = { .threads = p.threads, .mem = p.mem, .cpu_p = p.cpu_p, .cpu_c = p.cpu_c, .disk_io = {}, .cputimes = 0 };
 				for (const auto& sample : snapshot->samples) {
-					if (const auto it = measured.find(sample.pid); it != measured.end() and sample.rusage)
-						it->second.disk_io = { sample.rusage->ri_diskio_bytesread, sample.rusage->ri_diskio_byteswritten };
+					const auto it = measured.find(sample.pid);
+					if (it == measured.end()) continue;
+					it->second.cputimes = sample.cputimes;
+					if (sample.rusage) it->second.disk_io = { sample.rusage->ri_diskio_bytesread, sample.rusage->ri_diskio_byteswritten };
 				}
 
 				//? Update the details info box for process if active
@@ -2273,7 +2304,6 @@ namespace Proc {
 					redraw = true;
 				}
 
-				old_cputimes = cputimes;
 			} else {
 				//? Keep showing the previous list. Tree view adds up usage again below, so start from the measured values.
 				for (auto& p : current_procs) {

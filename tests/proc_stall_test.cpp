@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -13,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <time.h>
 
 #include <dlfcn.h>
 #include <libproc.h>
@@ -85,6 +87,10 @@ namespace {
 
 	Gate gate;
 
+	//* These processes report that they always use half a core, without doing so
+	std::atomic<pid_t> half_core[2] {};
+	constexpr double HALF_CORE = 50.0;
+
 	template <typename Function>
 	Function* system_function(const char* name) {
 		return reinterpret_cast<Function*>(dlsym(RTLD_NEXT, name));
@@ -95,13 +101,26 @@ namespace {
 extern "C" int sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen) {
 	static auto* const real = system_function<decltype(sysctl)>("sysctl");
 	if (namelen >= 3 and name[0] == CTL_KERN and name[1] == KERN_PROC and name[2] == KERN_PROC_ALL) gate.pass_list();
+	if (namelen >= 3 and name[0] == CTL_KERN and name[1] == KERN_PROCARGS2) gate.pass_pid(name[2]);
 	return real(name, namelen, oldp, oldlenp, newp, newlen);
 }
 
 extern "C" int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int buffersize) {
 	static auto* const real = system_function<decltype(proc_pidinfo)>("proc_pidinfo");
 	gate.pass_pid(pid);
-	return real(pid, flavor, arg, buffer, buffersize);
+	const int result = real(pid, flavor, arg, buffer, buffersize);
+	if (flavor == PROC_PIDTASKINFO and result == sizeof(proc_taskinfo) and (pid == half_core[0] or pid == half_core[1])) {
+		auto* const task = static_cast<proc_taskinfo*>(buffer);
+		task->pti_total_user = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 2;
+		task->pti_total_system = 0;
+	}
+	return result;
+}
+
+extern "C" int proc_pidpath(int pid, void* buffer, uint32_t buffersize) {
+	static auto* const real = system_function<decltype(proc_pidpath)>("proc_pidpath");
+	gate.pass_pid(pid);
+	return real(pid, buffer, buffersize);
 }
 
 extern "C" int proc_pid_rusage(int pid, int flavor, rusage_info_t* buffer) {
@@ -170,11 +189,15 @@ namespace {
 			Config::set("proc_filter", std::string {});
 			Config::set("proc_tree", false);
 			Config::set("proc_aggregate", false);
+			Config::set("proc_per_core", false);
 			Config::set("pause_proc_list", false);
 			Config::set("show_detailed", false);
 		}
 
-		void TearDown() override { gate.open(); }
+		void TearDown() override {
+			gate.open();
+			half_core[0] = half_core[1] = 0;
+		}
 	};
 }
 
@@ -261,4 +284,52 @@ TEST_F(ProcStallTest, OpensDetailsWhileThatProcessIsHeld) {
 	EXPECT_EQ(Proc::detailed.last_pid, static_cast<size_t>(child.pid()));
 	EXPECT_EQ(Proc::detailed.entry.name, "sleep");
 	EXPECT_FALSE(Proc::detailed.io_read.empty());
+}
+
+TEST_F(ProcStallTest, KeepsThePreviousListWhileANewProcessIsHeld) {
+	const Child before;
+	ASSERT_TRUE(collect_until([&](const Procs& procs) { return find(procs, before.pid()); }));
+
+	const Child added;
+	gate.close_pid(added.pid());
+	for (int i = 0; i < 3; i++) {
+		auto procs = collect();
+		ASSERT_TRUE(procs) << "collect() waited for the name of a new process";
+		EXPECT_TRUE(find(*procs, before.pid()));
+		EXPECT_FALSE(find(*procs, added.pid()));
+	}
+
+	gate.open();
+	auto procs = collect_until([&](const Procs& list) { return find(list, added.pid()); });
+	ASSERT_TRUE(procs);
+	EXPECT_EQ(find(*procs, added.pid())->name, "sleep");
+}
+
+//? One of the two is read before the other, so holding each in turn covers both what is read before a wait and after it
+TEST_F(ProcStallTest, CpuUsageStaysRightWhenOneProcessWasHeld) {
+	Config::set("proc_per_core", true);
+	const Child first, second;
+	half_core[0] = first.pid();
+	half_core[1] = second.pid();
+	ASSERT_TRUE(collect_until([&](const Procs& procs) { return find(procs, first.pid()) and find(procs, second.pid()); }));
+
+	for (const pid_t held : {first.pid(), second.pid()}) {
+		std::this_thread::sleep_for(300ms);
+		ASSERT_TRUE(collect());
+		std::this_thread::sleep_for(300ms);
+		gate.close_pid(held);
+		ASSERT_TRUE(collect()) << "collect() waited for a single process";
+		std::this_thread::sleep_for(1500ms);
+		gate.open();
+		for (int i = 0; i < 4; i++) {
+			std::this_thread::sleep_for(300ms);
+			auto procs = collect();
+			ASSERT_TRUE(procs);
+			for (const pid_t pid : {first.pid(), second.pid()}) {
+				const auto* proc = find(*procs, pid);
+				ASSERT_TRUE(proc);
+				EXPECT_NEAR(proc->cpu_p, HALF_CORE, 20.0) << (pid == held ? "the held process" : "the other process") << ", update " << i;
+			}
+		}
+	}
 }
