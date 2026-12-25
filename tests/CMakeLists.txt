@@ -22,3 +22,10 @@ target_link_libraries(btop_test libbtop_test)
 
 include(GoogleTest)
 gtest_discover_tests(btop_test)
+
+if(APPLE)
+  # Replaces system calls for the whole executable, so it is kept apart from the other tests
+  add_executable(btop_proc_stall_test proc_stall_test.cpp)
+  target_link_libraries(btop_proc_stall_test libbtop_test)
+  gtest_discover_tests(btop_proc_stall_test)
+endif()
