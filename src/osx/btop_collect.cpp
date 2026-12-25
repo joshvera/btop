@@ -61,6 +61,7 @@ tab-size = 4
 #include <future>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <ranges>
 #include <regex>
 #include <string>
@@ -1895,9 +1896,7 @@ namespace Proc {
 
 	fs::file_time_type passwd_time;
 
-	uint64_t cputimes;
 	int collapse = -1, expand = -1, toggle_children = -1, collapse_all = -1;
-	uint64_t old_cputimes = 0;
 	atomic<int> numpids = 0;
 	int filter_found = 0;
 
@@ -1913,8 +1912,200 @@ namespace Proc {
 		return "Unknown";
 	}
 
+	//* What the system reported about one process
+	struct ProcSample {
+		size_t pid;
+		uint64_t ppid, start_time;
+		uid_t uid;
+		int64_t nice;
+		char state;
+		//? Missing if the process can't be accessed (bad permissions or zombie processes)
+		std::optional<proc_taskinfo> task;
+		std::optional<rusage_info_v2> rusage;
+		//? Only read for processes that weren't known already
+		struct Identity { string name, cmd; };
+		std::optional<Identity> identity;
+		//? When the values above were read: CPU ticks of the whole system, and the time
+		uint64_t cputimes, time;
+	};
+
+	struct ProcSnapshot {
+		vector<ProcSample> samples;
+		//? Set if the snapshot failed
+		const char* error = nullptr;
+	};
+
+	//* Last measured values of a process, before tree view adds the usage of its children
+	struct ProcMeasurement {
+		size_t threads{};
+		uint64_t mem{};
+		double cpu_p{}, cpu_c{};
+		//? Missing for processes we don't own - same as in Linux
+		std::optional<std::pair<uint64_t, uint64_t>> disk_io;
+		uint64_t cputimes{};
+	};
+	static std::unordered_map<size_t, ProcMeasurement> measured;
+
+	//* Read the program name and command line of a process
+	static ProcSample::Identity identify_proc(const size_t pid) {
+		ProcSample::Identity identity { .name = "<defunct>", .cmd = {} };
+		char fullname[PROC_PIDPATHINFO_MAXSIZE];
+		if (proc_pidpath(pid, fullname, sizeof(fullname)) != 0) {
+			identity.name = std::string(fullname);
+			identity.name = identity.name.substr(identity.name.find_last_of('/') + 1);
+		}
+		auto& cmd = identity.cmd;
+		//? Get process arguments if possible, fallback to process path in case of failure
+		if (Shared::arg_max > 0) {
+			std::unique_ptr<char[]> proc_chars(new char[Shared::arg_max]);
+			int mib[] = {CTL_KERN, KERN_PROCARGS2, (int)pid};
+			size_t argmax = Shared::arg_max;
+			if (sysctl(mib, 3, proc_chars.get(), &argmax, nullptr, 0) == 0) {
+				int argc = 0;
+				memcpy(&argc, &proc_chars.get()[0], sizeof(argc));
+				std::string_view proc_args(proc_chars.get(), argmax);
+				if (size_t null_pos = proc_args.find('\0', sizeof(argc)); null_pos != string::npos) {
+					if (size_t start_pos = proc_args.find_first_not_of('\0', null_pos); start_pos != string::npos) {
+						while (argc-- > 0 and null_pos != string::npos and cmp_less(cmd.size(), 1000)) {
+							null_pos = proc_args.find('\0', start_pos);
+							cmd += (string)proc_args.substr(start_pos, null_pos - start_pos) + ' ';
+							start_pos = null_pos + 1;
+						}
+					}
+				}
+				if (not cmd.empty()) cmd.pop_back();
+			}
+		}
+		if (cmd.empty()) cmd = identity.name;
+		if (cmd.size() > 1000) {
+			cmd.resize(1000);
+			cmd.shrink_to_fit();
+		}
+		return identity;
+	}
+
+	//* CPU ticks of all cores since boot, idle ones included
+	static std::optional<uint64_t> total_cputimes() {
+		natural_t cpu_count;
+		MachProcessorInfo info{};
+		if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &cpu_count, &info.info_array, &info.info_count) != KERN_SUCCESS)
+			return std::nullopt;
+		const auto *cpu_load_info = (processor_cpu_load_info_data_t *)info.info_array;
+		uint64_t total = 0;
+		for (natural_t i = 0; i < cpu_count; i++) {
+			total	+= (cpu_load_info[i].cpu_ticks[CPU_STATE_USER]
+					+ cpu_load_info[i].cpu_ticks[CPU_STATE_NICE]
+					+ cpu_load_info[i].cpu_ticks[CPU_STATE_SYSTEM]
+					+ cpu_load_info[i].cpu_ticks[CPU_STATE_IDLE]);
+		}
+		return total;
+	}
+
+	//* Query the system for all processes. Any of these calls can block for as long as a process is in the middle of exec.
+	//* Runs outside the runner thread, so it must not touch the state in this namespace, and must not log:
+	//* the logger changes the privileges of the whole process.
+	static ProcSnapshot take_snapshot(const std::unordered_set<size_t>& known, const bool identify_new) {
+		ProcSnapshot snapshot;
+
+		int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+		size_t size = 0;
+		if (sysctl(mib, 4, nullptr, &size, nullptr, 0) < 0 || size == 0) {
+			return { .samples = {}, .error = "Unable to get size of kproc_infos" };
+		}
+		std::unique_ptr<kinfo_proc[]> processes(new kinfo_proc[size / sizeof(kinfo_proc)]);
+		if (sysctl(mib, 4, processes.get(), &size, nullptr, 0) != 0) return { .samples = {}, .error = "Unable to get kproc_infos" };
+
+		//? Reading the CPU totals for every process would be slow, so only do it again if the last process held us up
+		constexpr uint64_t max_age = 10'000;
+		uint64_t cputimes = 0, time = 0, read_at = 0;
+		const auto read_totals = [&] {
+			const auto total = total_cputimes();
+			if (not total) return false;
+			cputimes = *total;
+			time = time_micros();
+			read_at = uptime_micros();
+			return true;
+		};
+		constexpr auto totals_error = "Failed getting CPU load info";
+		if (not read_totals()) return { .samples = {}, .error = totals_error };
+
+		const size_t count = size / sizeof(struct kinfo_proc);
+		snapshot.samples.reserve(count);
+		for (size_t i = 0; i < count; i++) {  //* iterate over all processes in kinfo_proc
+			const struct kinfo_proc& kproc = processes.get()[i];
+			if (kproc.kp_proc.p_pid < 1) continue;
+			auto& sample = snapshot.samples.emplace_back(ProcSample {
+				.pid = (size_t)kproc.kp_proc.p_pid,
+				.ppid = (uint64_t)kproc.kp_eproc.e_ppid,
+				.start_time = (uint64_t)kproc.kp_proc.p_starttime.tv_sec * 1'000'000 + kproc.kp_proc.p_starttime.tv_usec,
+				.uid = kproc.kp_eproc.e_ucred.cr_uid,
+				.nice = kproc.kp_proc.p_nice,
+				.state = kproc.kp_proc.p_stat,
+				.task = {}, .rusage = {}, .identity = {},
+				.cputimes = cputimes, .time = time
+			});
+			if (not known.contains(sample.pid)) {
+				if (not identify_new) continue;
+				sample.identity = identify_proc(sample.pid);
+			}
+
+			struct proc_taskinfo pti{};
+			if (sizeof(pti) == proc_pidinfo(sample.pid, PROC_PIDTASKINFO, 0, &pti, sizeof(pti))) sample.task = pti;
+			rusage_info_v2 rusage;
+			if (proc_pid_rusage(sample.pid, RUSAGE_INFO_V2, (rusage_info_t *)&rusage) == 0) sample.rusage = rusage;
+
+			if (uptime_micros() - read_at > max_age and not read_totals()) return { .samples = {}, .error = totals_error };
+			sample.cputimes = cputimes;
+			sample.time = time;
+		}
+		return snapshot;
+	}
+
+	//* Get the next snapshot, or nothing if the system hasn't answered yet. At most one request is made at a time.
+	static std::optional<ProcSnapshot> next_snapshot(const bool identify_new) {
+		constexpr auto patience = std::chrono::milliseconds(500);
+		constexpr auto warn_after = 10;
+		//? The destructor of this future would wait for a held request. That is never reached, clean_quit() ends with _Exit().
+		static std::future<ProcSnapshot> pending;
+		static std::chrono::steady_clock::time_point requested;
+		static bool warned = false;
+
+		const auto receive = []() -> std::optional<ProcSnapshot> {
+			auto snapshot = pending.get();
+			if (snapshot.error == nullptr) return snapshot;
+			Logger::error("{}", snapshot.error);
+			return std::nullopt;
+		};
+
+		if (pending.valid()) {
+			const auto waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - requested).count();
+			if (pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout) {
+				if (not warned and waited >= warn_after) {
+					warned = true;
+					Logger::warning("The system hasn't returned the process list for {}s, showing the previous one.", waited);
+				}
+				return std::nullopt;
+			}
+			if (warned) Logger::info("The system returned the process list after about {}s.", waited);
+			warned = false;
+			auto late = receive();
+			//? With the SUID bit set, privileges were dropped while this request was running, so it may be incomplete
+			if (Global::real_uid == Global::set_uid) return late;
+		}
+
+		std::unordered_set<size_t> known;
+		for (const auto& p : current_procs) known.insert(p.pid);
+		requested = std::chrono::steady_clock::now();
+		pending = std::async(std::launch::async, [known = std::move(known), identify_new] { return take_snapshot(known, identify_new); });
+		if (pending.wait_for(patience) == std::future_status::timeout) return std::nullopt;
+		return receive();
+	}
+
 	//* Get detailed info for selected process
 	void _collect_details(const size_t pid, vector<proc_info> &procs) {
+		auto p_info = rng::find(procs, pid, &proc_info::pid);
+		if (p_info == procs.end()) return;
+
 		if (pid != detailed.last_pid) {
 			detailed = {};
 			detailed.last_pid = pid;
@@ -1922,7 +2113,6 @@ namespace Proc {
 		}
 
 		//? Copy proc_info for process from proc vector
-		auto p_info = rng::find(procs, pid, &proc_info::pid);
 		detailed.entry = *p_info;
 
 		//? Update cpu percent deque for process cpu graph
@@ -1957,11 +2147,9 @@ namespace Proc {
 
 		while (cmp_greater(detailed.mem_bytes.size(), width)) detailed.mem_bytes.pop_front();
 
-		rusage_info_current rusage;
-		if (proc_pid_rusage(pid, RUSAGE_INFO_CURRENT, (void **)&rusage) == 0) {
-			// this fails for processes we don't own - same as in Linux
-			detailed.io_read = floating_humanizer(rusage.ri_diskio_bytesread);
-			detailed.io_write = floating_humanizer(rusage.ri_diskio_byteswritten);
+		if (const auto found = measured.find(pid); found != measured.end() and found->second.disk_io) {
+			detailed.io_read = floating_humanizer(found->second.disk_io->first);
+			detailed.io_write = floating_humanizer(found->second.disk_io->second);
 		}
 	}
 
@@ -1996,43 +2184,12 @@ namespace Proc {
 		} else {
 			//* ---------------------------------------------Collection start----------------------------------------------
 
-			{  //* Get CPU totals
-				natural_t cpu_count;
-				kern_return_t error;
-				processor_cpu_load_info_data_t *cpu_load_info = nullptr;
-				MachProcessorInfo info{};
-				error = host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &cpu_count, &info.info_array, &info.info_count);
-				if (error != KERN_SUCCESS) {
-					Logger::error("Failed getting CPU load info");
-				}
-				cpu_load_info = (processor_cpu_load_info_data_t *)info.info_array;
-				cputimes = 0;
-				for (natural_t i = 0; i < cpu_count; i++) {
-					cputimes 	+= (cpu_load_info[i].cpu_ticks[CPU_STATE_USER]
-								+ cpu_load_info[i].cpu_ticks[CPU_STATE_NICE]
-								+ cpu_load_info[i].cpu_ticks[CPU_STATE_SYSTEM]
-								+ cpu_load_info[i].cpu_ticks[CPU_STATE_IDLE]);
-				}
-			}
-
 			should_filter = true;
-			int mib[] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
-			found.clear();
-			size_t size = 0;
-			const auto timeNow = time_micros();
-
-			if (sysctl(mib, 4, nullptr, &size, nullptr, 0) < 0 || size == 0) {
-				Logger::error("Unable to get size of kproc_infos");
-			}
-			uint64_t cpu_t = 0;
-
-			std::unique_ptr<kinfo_proc[]> processes(new kinfo_proc[size / sizeof(kinfo_proc)]);
-			if (sysctl(mib, 4, processes.get(), &size, nullptr, 0) == 0) {
-				size_t count = size / sizeof(struct kinfo_proc);
-				for (size_t i = 0; i < count; i++) {  //* iterate over all processes in kinfo_proc
-					struct kinfo_proc& kproc = processes.get()[i];
-					const size_t pid = (size_t)kproc.kp_proc.p_pid;
-					if (pid < 1) continue;
+			if (const auto snapshot = next_snapshot(not pause_proc_list)) {
+				uint64_t cpu_t = 0;
+				found.clear();
+				for (const auto& sample : snapshot->samples) {
+					const size_t pid = sample.pid;
 					found.push_back(pid);
 
 					//? Check if pid already exists in current_procs
@@ -2040,7 +2197,7 @@ namespace Proc {
 					auto find_old = rng::find(current_procs, pid, &proc_info::pid);
 					//? Only add new processes if not paused
 					if (find_old == current_procs.end()) {
-						if (not pause_proc_list) {
+						if (not pause_proc_list and sample.identity) {
 							current_procs.push_back({pid});
 							find_old = current_procs.end() - 1;
 							no_cache = true;
@@ -2053,64 +2210,28 @@ namespace Proc {
 
 					//? Get program name, command, username, parent pid, nice and status
 					if (no_cache) {
-						char fullname[PROC_PIDPATHINFO_MAXSIZE];
-						int rc = proc_pidpath(pid, fullname, sizeof(fullname));
-						string f_name = "<defunct>";
-						if (rc != 0) {
-							f_name = std::string(fullname);
-							size_t lastSlash = f_name.find_last_of('/');
-							f_name = f_name.substr(lastSlash + 1);
-						}
-						new_proc.name = f_name;
-						//? Get process arguments if possible, fallback to process path in case of failure
-						if (Shared::arg_max > 0) {
-							std::unique_ptr<char[]> proc_chars(new char[Shared::arg_max]);
-							int mib[] = {CTL_KERN, KERN_PROCARGS2, (int)pid};
-							size_t argmax = Shared::arg_max;
-							if (sysctl(mib, 3, proc_chars.get(), &argmax, nullptr, 0) == 0) {
-								int argc = 0;
-								memcpy(&argc, &proc_chars.get()[0], sizeof(argc));
-								std::string_view proc_args(proc_chars.get(), argmax);
-								if (size_t null_pos = proc_args.find('\0', sizeof(argc)); null_pos != string::npos) {
-									if (size_t start_pos = proc_args.find_first_not_of('\0', null_pos); start_pos != string::npos) {
-										while (argc-- > 0 and null_pos != string::npos and cmp_less(new_proc.cmd.size(), 1000)) {
-											null_pos = proc_args.find('\0', start_pos);
-											new_proc.cmd += (string)proc_args.substr(start_pos, null_pos - start_pos) + ' ';
-											start_pos = null_pos + 1;
-										}
-									}
-								}
-								if (not new_proc.cmd.empty()) new_proc.cmd.pop_back();
-							}
-						}
-						if (new_proc.cmd.empty()) new_proc.cmd = f_name;
-						if (new_proc.cmd.size() > 1000) {
-							new_proc.cmd.resize(1000);
-							new_proc.cmd.shrink_to_fit();
-						}
-						new_proc.ppid = kproc.kp_eproc.e_ppid;
-						new_proc.cpu_s = kproc.kp_proc.p_starttime.tv_sec * 1'000'000 + kproc.kp_proc.p_starttime.tv_usec;
-						struct passwd *pwd = getpwuid(kproc.kp_eproc.e_ucred.cr_uid);
+						new_proc.name = sample.identity->name;
+						new_proc.cmd = sample.identity->cmd;
+						new_proc.ppid = sample.ppid;
+						new_proc.cpu_s = sample.start_time;
+						struct passwd *pwd = getpwuid(sample.uid);
                         if (pwd != nullptr) {
                             new_proc.user = pwd->pw_name;
                         } else {
-                            new_proc.user = std::to_string(kproc.kp_eproc.e_ucred.cr_uid);
+                            new_proc.user = std::to_string(sample.uid);
                         }
 					}
-					new_proc.p_nice = kproc.kp_proc.p_nice;
-					new_proc.state = kproc.kp_proc.p_stat;
+					new_proc.p_nice = sample.nice;
+					new_proc.state = sample.state;
 
 					//? Get threads, mem and cpu usage
-					struct proc_taskinfo pti{};
-					if (sizeof(pti) == proc_pidinfo(new_proc.pid, PROC_PIDTASKINFO, 0, &pti, sizeof(pti))) {
-						new_proc.threads = pti.pti_threadnum;
-						new_proc.mem = pti.pti_resident_size;
-						cpu_t = pti.pti_total_user + pti.pti_total_system;
+					if (sample.task) {
+						new_proc.threads = sample.task->pti_threadnum;
+						new_proc.mem = sample.task->pti_resident_size;
+						cpu_t = sample.task->pti_total_user + sample.task->pti_total_system;
 
 						//? Physical footprint is what Activity Monitor and top report, resident size counts shared pages in every process
-						rusage_info_v2 rusage;
-						if (proc_pid_rusage(new_proc.pid, RUSAGE_INFO_V2, (rusage_info_t *)&rusage) == 0)
-							new_proc.mem = rusage.ri_phys_footprint;
+						if (sample.rusage) new_proc.mem = sample.rusage->ri_phys_footprint;
 
 						if (new_proc.cpu_t == 0) new_proc.cpu_t = cpu_t;
 					} else {
@@ -2120,11 +2241,14 @@ namespace Proc {
 						cpu_t = new_proc.cpu_t;
 					}
 
-					//? Process cpu usage since last update
-					new_proc.cpu_p = clamp(round(((cpu_t - new_proc.cpu_t) * Shared::machTck) / ((cputimes - old_cputimes) * Shared::clkTck)) * cmult / 1000.0, 0.0, 100.0 * Shared::coreCount);
+					//? Process cpu usage since this process was last measured
+					const auto last = measured.find(pid);
+					const uint64_t last_cputimes = last != measured.end() ? last->second.cputimes : 0;
+					const uint64_t elapsed = sample.cputimes > last_cputimes ? sample.cputimes - last_cputimes : 1;
+					new_proc.cpu_p = clamp(round(((cpu_t - new_proc.cpu_t) * Shared::machTck) / (elapsed * Shared::clkTck)) * cmult / 1000.0, 0.0, 100.0 * Shared::coreCount);
 
 					//? Process cumulative cpu usage since process start
-					new_proc.cpu_c = (double)(cpu_t * Shared::machTck) / (timeNow - new_proc.cpu_s);
+					new_proc.cpu_c = (double)(cpu_t * Shared::machTck) / (sample.time - new_proc.cpu_s);
 
 					//? Update cached value with latest cpu times
 					new_proc.cpu_t = cpu_t;
@@ -2161,6 +2285,17 @@ namespace Proc {
 					}
 				}
 
+				//? Remember the measured values, tree view changes them in current_procs
+				measured.clear();
+				for (const auto& p : current_procs)
+					measured[p.pid] = { .threads = p.threads, .mem = p.mem, .cpu_p = p.cpu_p, .cpu_c = p.cpu_c, .disk_io = {}, .cputimes = 0 };
+				for (const auto& sample : snapshot->samples) {
+					const auto it = measured.find(sample.pid);
+					if (it == measured.end()) continue;
+					it->second.cputimes = sample.cputimes;
+					if (sample.rusage) it->second.disk_io = { sample.rusage->ri_diskio_bytesread, sample.rusage->ri_diskio_byteswritten };
+				}
+
 				//? Update the details info box for process if active
 				if (show_detailed and got_detailed) {
 					_collect_details(detailed_pid, current_procs);
@@ -2169,7 +2304,17 @@ namespace Proc {
 					redraw = true;
 				}
 
-				old_cputimes = cputimes;
+			} else {
+				//? Keep showing the previous list. Tree view adds up usage again below, so start from the measured values.
+				for (auto& p : current_procs) {
+					if (const auto it = measured.find(p.pid); it != measured.end()) {
+						p.threads = it->second.threads;
+						p.mem = it->second.mem;
+						p.cpu_p = it->second.cpu_p;
+						p.cpu_c = it->second.cpu_c;
+					}
+				}
+				if (show_detailed and detailed_pid != detailed.last_pid) _collect_details(detailed_pid, current_procs);
 			}
 		}
 
@@ -2198,7 +2343,7 @@ namespace Proc {
 		}
 
 		//* Generate tree view if enabled
-		if (tree and (not no_update or should_filter or sorted_change)) {
+		if (tree and not current_procs.empty() and (not no_update or should_filter or sorted_change)) {
 			bool locate_selection = false;
 
 			if (toggle_children != -1) {
